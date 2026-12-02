@@ -1,13 +1,18 @@
 package internal
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,193 +59,94 @@ func TestNormalizeTargetURLInfersHTTPSForPort443(t *testing.T) {
 	}
 }
 
-func TestRedirectModeTreatsExplicit443AsDefaultHTTPSPort(t *testing.T) {
-	configured, err := normalizeTargetURL("media.example.com:443")
-	if err != nil {
-		t.Fatalf("normalize configured playback target: %v", err)
+func TestBoundedPlaybackRedirectRules(t *testing.T) {
+	if redirectOrigin(mustURL(t, "https://MEDIA.EXAMPLE.COM:443")) != redirectOrigin(mustURL(t, "https://media.example.com")) {
+		t.Fatal("equivalent HTTPS origins did not match")
 	}
-	if got := redirectHostKey(configured); got != "media.example.com" {
-		t.Fatalf("redirect host key = %q, want media.example.com", got)
+	for _, tc := range []struct {
+		name, method, path, location string
+		wantStatus, wantCalls        int
+	}{
+		{"explicit default port", http.MethodGet, "/Videos/1/stream", "https://media.example.com:443/stream", http.StatusOK, 2},
+		{"protocol-relative", http.MethodHead, "/emby/Audio/1/stream", "//media.example.com/stream", http.StatusOK, 2},
+		{"artwork", http.MethodGet, "/emby/Items/1/Images/Primary", "/images/cover.jpg", http.StatusOK, 2},
+		{"artwork is same origin only", http.MethodGet, "/Items/1/Images/Primary", "https://media.example.com/cover", http.StatusFound, 1},
+		{"HTTPS is not downgraded", http.MethodGet, "/Videos/1/stream", "http://media.example.com/stream", http.StatusFound, 1},
+		{"other configured ports do not match", http.MethodGet, "/Videos/1/stream", "https://media.example.com:8443/stream", http.StatusFound, 1},
+		{"regular API response", http.MethodGet, "/Items/1/PlaybackInfo", "https://media.example.com/info", http.StatusFound, 1},
+		{"POST redirect is returned", http.MethodPost, "/Videos/1/stream", "https://media.example.com/info", http.StatusFound, 1},
+		{"unsupported origin", http.MethodGet, "/Videos/1/stream", "https://another.example.com/stream", http.StatusFound, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			transport := redirectTransport{
+				transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					calls++
+					status := http.StatusOK
+					header := make(http.Header)
+					if calls == 1 {
+						status = http.StatusFound
+						header.Set("Location", tc.location)
+					} else {
+						if req.Method != tc.method || req.Header.Get("Range") != "bytes=10-" || req.Host != req.URL.Host {
+							t.Errorf("redirect request changed semantics: %s %s %v", req.Method, req.Host, req.Header)
+						}
+						if req.URL.Hostname() == "media.example.com" && (req.Header.Get("X-Emby-Token") != "" || req.Header.Get("Cookie") != "") {
+							t.Error("credentials were forwarded to a different origin")
+						}
+					}
+					return &http.Response{StatusCode: status, Header: header, Body: http.NoBody}, nil
+				}),
+				origins: map[string]bool{"https://api.example.com:443": true, "https://media.example.com:443": true, "http://media.example.com:80": true},
+			}
+			r := httptest.NewRequest(tc.method, "https://api.example.com"+tc.path, nil)
+			r.Header.Set("Range", "bytes=10-")
+			r.Header.Set("X-Emby-Token", "example-token")
+			r.Header.Set("Cookie", "example=1")
+			r = r.WithContext(context.WithValue(r.Context(), redirectClassKey{}, classifyRedirect(r)))
+			resp, err := transport.RoundTrip(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if calls != tc.wantCalls || resp.StatusCode != tc.wantStatus {
+				t.Fatalf("calls=%d response=%d, want %d / %d", calls, resp.StatusCode, tc.wantCalls, tc.wantStatus)
+			}
+			if tc.wantStatus == 302 && resp.Header.Get("Location") != tc.location {
+				t.Fatal("original Location was not preserved")
+			}
+		})
 	}
+}
 
-	calls := 0
-	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if calls == 1 {
-			return &http.Response{
-				StatusCode: http.StatusFound,
-				Header:     http.Header{"Location": []string{"https://media.example.com/Videos/1/stream"}},
-				Body:       io.NopCloser(strings.NewReader("")),
-				Request:    req,
-			}, nil
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader("proxied")),
-			Request:    req,
-		}, nil
-	})
-	transport := &clientTransport{
-		client: &http.Client{Transport: base},
-	}
-	req := httptest.NewRequest(http.MethodGet, "http://api.example.com/Videos/1/stream", nil)
-	resp, err := transport.RoundTrip(req)
+func mustURL(t *testing.T, value string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(value)
 	if err != nil {
-		t.Fatalf("RoundTrip: %v", err)
+		t.Fatal(err)
+	}
+	return u
+}
+
+func TestPlaybackRedirectLimit(t *testing.T) {
+	var calls int
+	transport := redirectTransport{
+		transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: http.StatusFound, Body: http.NoBody, Header: http.Header{"Location": []string{"/Videos/1/stream"}}}, nil
+		}),
+		origins: map[string]bool{"https://api.example.com:443": true},
+	}
+	r := httptest.NewRequest(http.MethodGet, "https://api.example.com/Videos/1/stream", nil)
+	r = r.WithContext(context.WithValue(r.Context(), redirectClassKey{}, classifyRedirect(r)))
+	resp, err := transport.RoundTrip(r)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if calls != 2 || resp.StatusCode != http.StatusOK {
-		t.Fatalf("redirect follow calls=%d status=%d, want calls=2 status=200", calls, resp.StatusCode)
+	if calls != maxPlaybackRedirects+1 || resp.StatusCode != http.StatusFound {
+		t.Fatalf("calls/status = %d/%d, want %d/302", calls, resp.StatusCode, maxPlaybackRedirects+1)
 	}
-	if got := resp.Request.URL.String(); got != "https://media.example.com/Videos/1/stream" {
-		t.Fatalf("followed URL = %q", got)
-	}
-
-	t.Run("follows redirect regardless of scheme", func(t *testing.T) {
-		calls := 0
-		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			calls++
-			if calls == 1 {
-				return &http.Response{
-					StatusCode: http.StatusFound,
-					Header:     http.Header{"Location": []string{"http://media.example.com/Videos/1/stream"}},
-					Body:       io.NopCloser(strings.NewReader("")),
-					Request:    req,
-				}, nil
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader("proxied")),
-				Request:    req,
-			}, nil
-		})
-		transport := &clientTransport{
-			client: &http.Client{Transport: base},
-		}
-		req := httptest.NewRequest(http.MethodGet, "http://api.example.com/Videos/1/stream", nil)
-		resp, err := transport.RoundTrip(req)
-		if err != nil {
-			t.Fatalf("RoundTrip: %v", err)
-		}
-		defer resp.Body.Close()
-		if calls != 2 || resp.StatusCode != http.StatusOK {
-			t.Fatalf("redirect calls=%d status=%d, want calls=2 status=200", calls, resp.StatusCode)
-		}
-	})
-
-	t.Run("follows custom GET redirect path", func(t *testing.T) {
-		calls := 0
-		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			calls++
-			if calls == 1 {
-				return &http.Response{
-					StatusCode: http.StatusFound,
-					Header:     http.Header{"Location": []string{"https://media.example.com/custom/play/path"}},
-					Body:       io.NopCloser(strings.NewReader("")),
-					Request:    req,
-				}, nil
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader("proxied")),
-				Request:    req,
-			}, nil
-		})
-		transport := &clientTransport{
-			client: &http.Client{Transport: base},
-		}
-		req := httptest.NewRequest(http.MethodGet, "http://api.example.com/custom/play/path", nil)
-		resp, err := transport.RoundTrip(req)
-		if err != nil {
-			t.Fatalf("RoundTrip: %v", err)
-		}
-		defer resp.Body.Close()
-		if calls != 2 || resp.StatusCode != http.StatusOK {
-			t.Fatalf("custom redirect calls=%d status=%d, want calls=2 status=200", calls, resp.StatusCode)
-		}
-	})
-
-	t.Run("follows protocol-relative redirect", func(t *testing.T) {
-		calls := 0
-		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			calls++
-			if calls == 1 {
-				return &http.Response{
-					StatusCode: http.StatusFound,
-					Header:     http.Header{"Location": []string{"//media.example.com/custom/play/path"}},
-					Body:       io.NopCloser(strings.NewReader("")),
-					Request:    req,
-				}, nil
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader("proxied")),
-				Request:    req,
-			}, nil
-		})
-		transport := &clientTransport{
-			client: &http.Client{Transport: base},
-		}
-		req := httptest.NewRequest(http.MethodGet, "https://api.example.com/custom/play/path", nil)
-		resp, err := transport.RoundTrip(req)
-		if err != nil {
-			t.Fatalf("RoundTrip: %v", err)
-		}
-		defer resp.Body.Close()
-		if calls != 2 || resp.StatusCode != http.StatusOK {
-			t.Fatalf("protocol-relative redirect calls=%d status=%d, want calls=2 status=200", calls, resp.StatusCode)
-		}
-		if got := resp.Request.URL.String(); got != "https://media.example.com/custom/play/path" {
-			t.Fatalf("protocol-relative redirect URL = %q", got)
-		}
-	})
-
-	t.Run("follows POST redirect with method preserved", func(t *testing.T) {
-		calls := 0
-		var secondMethod string
-		base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			calls++
-			if calls == 1 {
-				return &http.Response{
-					StatusCode: http.StatusTemporaryRedirect,
-					Header:     http.Header{"Location": []string{"https://media.example.com/Users/AuthenticateByName"}},
-					Body:       io.NopCloser(strings.NewReader("")),
-					Request:    req,
-				}, nil
-			}
-			secondMethod = req.Method
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader("ok")),
-				Request:    req,
-			}, nil
-		})
-		transport := &clientTransport{
-			client: &http.Client{Transport: base},
-		}
-		req := httptest.NewRequest(http.MethodPost, "http://api.example.com/Users/AuthenticateByName", strings.NewReader(`{"Username":"test"}`))
-		// http.Client only replays a 307/308 body when GetBody is set;
-		// httptest.NewRequest leaves it nil.
-		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader(`{"Username":"test"}`)), nil
-		}
-		resp, err := transport.RoundTrip(req)
-		if err != nil {
-			t.Fatalf("RoundTrip: %v", err)
-		}
-		defer resp.Body.Close()
-		if calls != 2 || resp.StatusCode != http.StatusOK {
-			t.Fatalf("POST redirect calls=%d status=%d, want calls=2 status=200", calls, resp.StatusCode)
-		}
-		if secondMethod != http.MethodPost {
-			t.Fatalf("redirected method = %q, want POST preserved by 307", secondMethod)
-		}
-	})
 }
 
 func TestReverseProxyRebuildsForwardingHeadersAfterHopHeaderRemoval(t *testing.T) {
@@ -362,8 +268,9 @@ func TestRateLimitedWriterUsesPerRequestProgress(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writer := &rateLimitedWriter{
 		ResponseWriter: recorder,
+		ctx:            t.Context(),
 		bytesPerSec:    1024,
-		written:        &siteTraffic,
+		written:        func(n int64) { siteTraffic.Add(n) },
 		local:          &perRequest,
 		start:          time.Now().Add(-time.Second),
 	}
@@ -383,6 +290,22 @@ func TestRateLimitedWriterUsesPerRequestProgress(t *testing.T) {
 	}
 	if got := siteTraffic.Load(); got != (10<<20)+int64(len(payload)) {
 		t.Fatalf("site traffic = %d, want %d", got, (10<<20)+len(payload))
+	}
+}
+
+func TestRateLimitedWriterStopsWhenRequestIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	recorder := httptest.NewRecorder()
+	writer := &rateLimitedWriter{
+		ResponseWriter: recorder,
+		ctx:            ctx,
+		bytesPerSec:    1,
+		written:        func(int64) { t.Error("cancelled response recorded traffic") },
+		start:          time.Now(),
+	}
+	if n, err := writer.Write([]byte("cancelled")); n != 0 || err != context.Canceled {
+		t.Fatalf("Write = %d, %v; want no bytes and context cancellation", n, err)
 	}
 }
 
@@ -418,18 +341,25 @@ func TestFlushTrafficUpdatesBaselineAndStopPersistsPendingUsage(t *testing.T) {
 		t.Fatalf("CreateSite: %v", err)
 	}
 
-	inst := &ProxyInstance{Site: *site}
-	inst.bytesIn.Store(120)
-	inst.bytesOut.Store(80)
-	app.PM.proxies[site.ID] = inst
-
-	app.PM.FlushTraffic()
-
-	if got := inst.persistedTraffic.Load(); got != 200 {
-		t.Fatalf("persistedTraffic after flush = %d, want 200", got)
+	if err := app.PM.StartSite(*site); err != nil {
+		t.Fatal(err)
 	}
-	inst.bytesIn.Store(10)
-	inst.bytesOut.Store(5)
+	inst := app.PM.proxies[site.ID]
+	const workers = 8
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			inst.addIn(15)
+			inst.addOut(10)
+			app.PM.FlushTraffic()
+		})
+	}
+	wg.Wait()
+	if got := inst.total.Load(); got != 200 {
+		t.Fatalf("total after concurrent flushes = %d, want 200", got)
+	}
+	inst.addIn(10)
+	inst.addOut(5)
 	app.PM.StopSite(site.ID)
 
 	reloaded, err := app.DB.GetSite(site.ID)
@@ -438,6 +368,41 @@ func TestFlushTrafficUpdatesBaselineAndStopPersistsPendingUsage(t *testing.T) {
 	}
 	if reloaded.TrafficUsed != 215 {
 		t.Fatalf("traffic_used = %d, want 215", reloaded.TrafficUsed)
+	}
+}
+
+func TestFlushTrafficRestoresUncommittedDeltas(t *testing.T) {
+	app := newTestApp(t)
+	site, err := app.DB.CreateSite("retry", "/retry", "http://127.0.0.1:8096", "", "direct", "[]", "infuse", 1024, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.PM.StartSite(*site); err != nil {
+		t.Fatal(err)
+	}
+	inst := app.PM.proxies[site.ID]
+	inst.addIn(12)
+	inst.addOut(34)
+	// Hold the sole SQLite connection while the first flush times out.
+	blocked, err := app.DB.DB.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocked.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	if err := app.PM.FlushTrafficContext(ctx); err == nil {
+		t.Fatal("expected a timed-out flush")
+	}
+	if err := blocked.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.PM.FlushTrafficContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := app.DB.GetSite(site.ID)
+	if err != nil || stored.TrafficUsed != 46 || inst.total.Load() != 46 {
+		t.Fatalf("persisted=%+v err=%v total=%d, want usage=46", stored, err, inst.total.Load())
 	}
 }
 
@@ -679,5 +644,161 @@ func TestStatusWriterRecordsFirstStatusCode(t *testing.T) {
 	implicit.Write([]byte("ok"))
 	if implicit.status != http.StatusOK {
 		t.Fatalf("implicit status = %d, want 200", implicit.status)
+	}
+}
+
+func TestWebSocketPreservesBufferedFramesAndClosesPeer(t *testing.T) {
+	const key = "dGhlIHNhbXBsZSBub25jZQ=="
+	const accepted = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+	upstreamFrame := []byte{0x81, 0x02, 'o', 'k'}
+	clientFrame := []byte{0x81, 0x82, 1, 2, 3, 4, 'h' ^ 1, 'i' ^ 2}
+	readDone := make(chan error, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/socket" || r.Header.Get("Sec-WebSocket-Key") != key {
+			readDone <- fmt.Errorf("upstream path/handshake: %s", r.URL.Path)
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			readDone <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+		fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", accepted)
+		_, _ = rw.Write(upstreamFrame)
+		if err := rw.Flush(); err != nil {
+			readDone <- err
+			return
+		}
+		frame := make([]byte, len(clientFrame))
+		if _, err := io.ReadFull(rw, frame); err != nil || !bytes.Equal(frame, clientFrame) {
+			readDone <- fmt.Errorf("client frame %x: %v", frame, err)
+			return
+		}
+		_, err = rw.ReadByte()
+		if err != io.EOF {
+			readDone <- fmt.Errorf("peer did not close: %v", err)
+			return
+		}
+		readDone <- nil
+	}))
+	defer upstream.Close()
+	pm := NewProxyManager(nil)
+	if err := pm.StartSite(Site{ID: 1, Name: "ws", PathPrefix: "/demo", TargetURL: upstream.URL, UAMode: "infuse"}); err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { pm.TryServe(w, r) }))
+	defer proxy.Close()
+	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxy.URL, "http://"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	request := fmt.Sprintf("GET /demo/socket HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", key)
+	if _, err := conn.Write(append([]byte(request), clientFrame...)); err != nil {
+		t.Fatal(err)
+	}
+	rd := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(rd, &http.Request{Method: http.MethodGet})
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("handshake = %+v: %v", resp, err)
+	}
+	frame := make([]byte, len(upstreamFrame))
+	if _, err := io.ReadFull(rd, frame); err != nil || !bytes.Equal(frame, upstreamFrame) {
+		t.Fatalf("upstream frame %x: %v", frame, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("WebSocket peer was not closed")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := pm.GracefulShutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := pm.DrainTraffic(); len(got) != 1 || got[0].BytesIn != int64(len(clientFrame)) || got[0].BytesOut != int64(len(upstreamFrame)) {
+		t.Fatalf("WebSocket traffic = %+v", got)
+	}
+	if got := pm.DrainAccessLogs(); len(got) != 1 || got[0].Status != http.StatusSwitchingProtocols {
+		t.Fatalf("WebSocket access log = %+v", got)
+	}
+}
+
+func TestShutdownDrainsResponseBeforeFinalTrafficFlush(t *testing.T) {
+	app := newTestApp(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		_, _ = io.WriteString(w, "final response")
+	}))
+	defer upstream.Close()
+	defer unblock()
+	site, err := app.DB.CreateSite("shutdown", "/shutdown", upstream.URL, "", "direct", "[]", "infuse", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.PM.StartSite(*site); err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { app.PM.TryServe(w, r) }))
+	defer proxy.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxy.URL+"/shutdown/Items", nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		resp, err := proxy.Client().Do(req)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err == nil && string(body) != "final response" {
+			err = fmt.Errorf("unexpected response %q", body)
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("proxy request did not enter upstream")
+	}
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- app.PM.ShutdownHTTP(ctx, proxy.Config) }()
+	select {
+	case err := <-shutdown:
+		t.Fatalf("shutdown completed before active request: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-shutdown; err != nil {
+		t.Fatal(err)
+	}
+	if err := app.PM.GracefulShutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := app.DB.GetSite(site.ID)
+	if err != nil || persisted.TrafficUsed != int64(len("final response")) {
+		t.Fatalf("persisted traffic=%+v err=%v", persisted, err)
 	}
 }

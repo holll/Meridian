@@ -29,11 +29,63 @@ func TestHandleSitesCreateRollsBackOnDuplicatePathPrefix(t *testing.T) {
 	req2.Header.Set("Content-Type", "application/json")
 	rr2 := httptest.NewRecorder()
 	router.ServeHTTP(rr2, authRequest(req2, token))
-	if rr2.Code != http.StatusInternalServerError {
+	if rr2.Code != http.StatusConflict {
 		t.Fatalf("duplicate path_prefix status = %d body=%s", rr2.Code, rr2.Body.String())
 	}
 	if count := lenMust(app.DB.ListSites()); count != 1 {
 		t.Fatalf("site count = %d, want 1 after failed duplicate create", count)
+	}
+}
+
+func TestHandleSitePersistenceFailureLeavesLiveRoute(t *testing.T) {
+	app := newTestApp(t)
+	token := createTestAdmin(t, app)
+	router := setupTestRouter(app)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("original upstream"))
+	}))
+	defer upstream.Close()
+	call := func(method, path, payload string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, authRequest(req, token))
+		return w
+	}
+	payload := fmt.Sprintf(`{"name":"site","path_prefix":" /keep/ ","target_url":%q}`, upstream.URL)
+	if w := call(http.MethodPost, "/api/sites", payload); w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	sites, err := app.DB.ListSites()
+	if err != nil || len(sites) != 1 || sites[0].PathPrefix != "/keep" {
+		t.Fatalf("canonical database site: %+v err=%v", sites, err)
+	}
+	siteID := sites[0].ID
+	if w := call(http.MethodPost, "/api/sites", payload); w.Code != http.StatusConflict {
+		t.Fatalf("canonical duplicate: %d %s", w.Code, w.Body)
+	}
+	if _, err := app.DB.DB.Exec(`CREATE TRIGGER reject_site_write BEFORE UPDATE ON sites BEGIN SELECT RAISE(ABORT, 'test update failure'); END;
+		CREATE TRIGGER reject_site_delete BEFORE DELETE ON sites BEGIN SELECT RAISE(ABORT, 'test delete failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := fmt.Sprintf("/api/sites/%d", siteID)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPut, endpoint, `{"name":"replaced","path_prefix":"/new","target_url":"http://127.0.0.1:8096"}`},
+		{http.MethodPost, endpoint + "/toggle", ""},
+		{http.MethodDelete, endpoint, ""},
+	} {
+		if w := call(tc.method, tc.path, tc.body); w.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body)
+		}
+		site, err := app.DB.GetSite(siteID)
+		if err != nil || !site.Enabled || site.PathPrefix != "/keep" || !app.PM.IsRunning(siteID) {
+			t.Fatalf("failed %s changed site: %+v err=%v", tc.method, site, err)
+		}
+		w := httptest.NewRecorder()
+		if !app.PM.TryServe(w, httptest.NewRequest(http.MethodGet, "/keep/resource", nil)) || w.Body.String() != "original upstream" {
+			t.Fatalf("old route not served: %d %s", w.Code, w.Body)
+		}
 	}
 }
 
@@ -101,7 +153,7 @@ func TestHandleSiteUpdateRollsBackOnDuplicatePathPrefix(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, authRequest(req, token))
 
-	if w.Code != http.StatusInternalServerError {
+	if w.Code != http.StatusConflict {
 		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
 	}
 	reloaded, err := app.DB.GetSite(site2.ID)
@@ -151,7 +203,7 @@ func TestHandleSiteUpdateFailureRestoresCustomUAFields(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, authRequest(req, token))
-	if w.Code != http.StatusInternalServerError {
+	if w.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 
@@ -193,6 +245,48 @@ func TestHandleSiteUpdatePreservesOmittedSpeedLimit(t *testing.T) {
 	}
 	if reloaded.SpeedLimit != 25 {
 		t.Fatalf("speed_limit = %d, want preserved value 25", reloaded.SpeedLimit)
+	}
+}
+
+func TestHandleSiteUpdatePreservesExactQuotaUnlessExplicit(t *testing.T) {
+	app := newTestApp(t)
+	token := createTestAdmin(t, app)
+	const quota = int64(256<<20 + 17)
+	site, err := app.DB.CreateSite("limited", "/limited", "http://127.0.0.1:8096", "", "direct", "[]", "infuse", quota, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB.ToggleSite(site.ID); err != nil {
+		t.Fatal(err)
+	}
+	router := setupTestRouter(app)
+	for _, tc := range []struct {
+		name string
+		attr string
+		want int64
+	}{
+		{"omitted", "", quota},
+		{"null", `,"traffic_quota":null`, quota},
+		{"explicit zero", `,"traffic_quota":0`, 0},
+		{"new exact value", `,"traffic_quota":536870913`, 536870913},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"name":"renamed","path_prefix":"/limited","target_url":"http://127.0.0.1:8096"` + tc.attr + `}`
+			req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/sites/%d", site.ID), strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, authRequest(req, token))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+			}
+			stored, err := app.DB.GetSite(site.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.TrafficQuota != tc.want {
+				t.Fatalf("traffic_quota = %d, want %d", stored.TrafficQuota, tc.want)
+			}
+		})
 	}
 }
 

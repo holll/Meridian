@@ -50,6 +50,11 @@ function renderRelay() {
           </button>
         </div>
       </div>
+      <details class="relay-update-help">
+        <summary>如何更新节点</summary>
+        <p>面板无法在线更新节点。请在对应节点主机上以管理员身份运行：</p>
+        <code class="relay-update-command">bash &lt;(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install-relay.sh) update</code>
+      </details>
       <div id="relay-table-wrap" style="overflow-x:auto">
         <table>
           <thead><tr>
@@ -62,8 +67,14 @@ function renderRelay() {
     </div>
   `;
 
-  document.getElementById('btn-relay-refresh').onclick = loadRelayNodes;
-  document.getElementById('btn-relay-install-cmd').onclick = showInstallCmdModal;
+  document.getElementById('btn-relay-refresh').addEventListener('click', loadRelayNodes);
+  document.getElementById('btn-relay-install-cmd').addEventListener('click', showInstallCmdModal);
+  document.getElementById('relay-table').addEventListener('click', event => {
+    const button = event.target.closest('button[data-relay-action]');
+    if (!button) return;
+    const { relayAction, relayName } = button.dataset;
+    if (relayAction === 'delete') confirmDeleteRelayNode(relayName, button);
+  });
   loadRelayNodes();
 
   if (relayRefreshTimer) clearInterval(relayRefreshTimer);
@@ -74,95 +85,101 @@ function renderRelay() {
 
 // showInstallCmdModal fetches the one-line install command and lets the
 // operator pick a node name before copying it to the clipboard.
-async function showInstallCmdModal() {
+async function showInstallCmdModal(event) {
+  const modal = openModal({title: '安装新节点', invoker: event.currentTarget, closeOnBackdrop: true,
+    body: '<div class="relay-loading" role="status">正在加载安装命令…</div>'});
   let command;
   try {
     const data = await API.getRelayInstallCmd();
     command = data.command;
   } catch (e) {
-    Toast.error(e.message);
+    modal.setContent('');
+    modal.setFeedback(e.message);
     return;
   }
+  if (!modal.isCurrent()) return;
 
-  document.getElementById('modal-title').textContent = '安装新节点';
-  document.getElementById('modal-body').innerHTML = `
+  modal.setContent(`
     <div class="form-group">
-      <label>节点名称（全局唯一，如 Unicom-SH）</label>
+      <label for="relay-node-name">节点名称（全局唯一，如 Unicom-SH）</label>
       <input type="text" class="form-input" id="relay-node-name" placeholder="如：Unicom-SH" maxlength="100" autocomplete="off" spellcheck="false">
     </div>
     <div class="form-group">
-      <label>安装命令（随节点名称更新，点击复制）</label>
+      <label for="relay-install-cmd">安装命令（随节点名称更新）</label>
       <textarea readonly class="form-input mono" id="relay-install-cmd" rows="4" style="font-size:.76rem;white-space:pre-wrap"></textarea>
-    </div>`;
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="relay-cmd-cancel">取消</button>
-    <button class="btn-modal primary" id="relay-cmd-copy">复制命令</button>`;
+    </div>`, `
+    <button type="button" class="btn-modal secondary" id="relay-cmd-cancel">取消</button>
+    <button type="button" class="btn-modal primary" id="relay-cmd-copy" disabled>复制命令</button>`);
 
   const nameInput = document.getElementById('relay-node-name');
   const cmdArea = document.getElementById('relay-install-cmd');
+  const copy = document.getElementById('relay-cmd-copy');
+  let copying = false;
   const renderCmd = () => {
-    const name = nameInput.value.trim() || '__NODE__';
-    cmdArea.value = command.replace('__NODE__', name);
+    const name = nameInput.value.trim();
+    // Keep the node name a single literal argument in the shell command.
+    cmdArea.value = name ? command.replace('__NODE__', () => "'" + name.replaceAll("'", "'\\''") + "'") : '填写节点名称后生成安装命令。';
+    copy.disabled = copying || !name;
   };
   nameInput.addEventListener('input', renderCmd);
   renderCmd();
 
-  document.getElementById('relay-cmd-cancel').addEventListener('click', closeModal);
-  document.getElementById('relay-cmd-copy').addEventListener('click', async () => {
-    await copyToClipboard(cmdArea.value);
-    closeModal();
-    Toast.success('安装命令已复制');
-  });
-
-  openModal({ closeOnBackdrop: true });
-  nameInput.focus();
-}
-
-// updateRelayNode sends a one-shot self-update signal to a node; the node
-// performs the update on its next heartbeat (60s).
-window.updateRelayNode = async function(name) {
-  try {
-    await API.updateRelayNode(name);
-    Toast.success('更新指令已下发，节点将在下次心跳时执行（约 1 分钟内）');
-  } catch (e) {
-    Toast.error('下发失败：' + e.message);
-  }
-};
-
-// confirmDeleteRelayNode removes a node registration (e.g. after renaming it).
-window.confirmDeleteRelayNode = function(name) {
-  document.getElementById('modal-title').textContent = '删除节点';
-  document.getElementById('modal-body').innerHTML = `
-    <p>确定删除节点 <b>${esc(name)}</b> 吗？</p>
-    <p style="color:var(--white-38);font-size:.85rem;margin-top:8px">仅删除注册信息，历史访问日志保留。节点重新上线（下次心跳）会自动重新注册。</p>`;
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="relay-del-cancel">取消</button>
-    <button class="btn-modal primary" id="relay-del-confirm" style="background:var(--red)">删除</button>`;
-  document.getElementById('relay-del-cancel').addEventListener('click', closeModal);
-  document.getElementById('relay-del-confirm').addEventListener('click', async () => {
+  document.getElementById('relay-cmd-cancel').addEventListener('click', modal.close);
+  copy.addEventListener('click', async () => {
+    if (!modal.isCurrent() || copy.disabled) return;
+    copying = true;
+    copy.disabled = true;
     try {
-      await API.deleteRelayNode(name);
-      closeModal();
-      Toast.success('节点已删除');
-      loadRelayNodes();
-    } catch (e) {
-      Toast.error('删除失败：' + e.message);
+      let copied;
+      try {
+        await navigator.clipboard.writeText(cmdArea.value);
+        copied = true;
+      } catch (e) {
+        if (!modal.isCurrent()) return;
+        cmdArea.focus();
+        cmdArea.select();
+        copied = document.execCommand('copy');
+      }
+      if (!modal.isCurrent()) return;
+      if (!copied) {
+        modal.setFeedback('无法自动复制，请手动复制已选中的命令。');
+        return;
+      }
+      modal.close();
+      Toast.success('安装命令已复制');
+    } catch {
+      modal.setFeedback('无法自动复制，请手动复制已选中的命令。');
+    } finally {
+      copying = false;
+      if (modal.isCurrent()) renderCmd();
     }
   });
-  openModal({ closeOnBackdrop: true });
-};
+}
 
-async function copyToClipboard(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch (e) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
-  }
+// Removes only the node registration; historical logs are retained.
+function confirmDeleteRelayNode(name, invoker) {
+  const modal = openModal({title: '删除节点', invoker, initialFocus: '#relay-del-cancel', closeOnBackdrop: true,
+    body: `<p>确定删除节点 <b>${esc(name)}</b> 吗？</p>
+    <p style="color:var(--white-60);font-size:.85rem;margin-top:8px">仅删除注册信息，历史访问日志保留。节点重新上线（下次心跳）会自动重新注册。</p>`, footer: `
+    <button type="button" class="btn-modal secondary" id="relay-del-cancel">取消</button>
+    <button type="button" class="btn-modal primary" id="relay-del-confirm" style="background:var(--red)">删除</button>`});
+  const submit = document.getElementById('relay-del-confirm');
+  document.getElementById('relay-del-cancel').addEventListener('click', modal.close);
+  submit.addEventListener('click', async () => {
+    if (!modal.isCurrent() || submit.disabled) return;
+    submit.disabled = true;
+    modal.setFeedback('');
+    try {
+      await API.deleteRelayNode(name);
+      modal.close();
+      Toast.success('节点已删除');
+      if (Router.current === 'relay') loadRelayNodes();
+    } catch (e) {
+      modal.setFeedback('删除失败：' + e.message);
+    } finally {
+      if (modal.isCurrent()) submit.disabled = false;
+    }
+  });
 }
 
 function stopRelayRefresh() {
@@ -222,11 +239,8 @@ async function loadRelayNodes() {
         </span></td>
         <td>
           <div style="display:flex;gap:6px">
-            <button class="btn-relay-refresh" title="一键更新此节点（节点将在下次心跳时执行）" onclick="updateRelayNode('${esc(n.name)}')">
-              <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-            </button>
-            <button class="btn-relay-refresh" title="删除此节点注册（改名后请删除旧名称记录）" onclick="confirmDeleteRelayNode('${esc(n.name)}')" style="color:var(--red)">
-              <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            <button type="button" class="btn-relay-refresh" data-relay-action="delete" data-relay-name="${esc(n.name)}" aria-label="删除节点 ${esc(n.name)}" title="删除此节点注册（改名后请删除旧名称记录）" style="color:var(--red)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
             </button>
           </div>
         </td>
@@ -235,7 +249,7 @@ async function loadRelayNodes() {
   } catch (e) {
     const tbody = document.getElementById('relay-table');
     if (tbody) {
-      tbody.innerHTML = '<tr><td colspan="8" class="relay-empty" style="color:var(--red)">加载失败：' + esc(e.message) + '</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="relay-empty" style="color:var(--red)">加载失败：' + esc(e.message) + '</td></tr>';
     }
   } finally {
     if (refreshBtn) refreshBtn.classList.remove('spinning');

@@ -163,6 +163,40 @@ func TestHandleAccessLogsSearchParams(t *testing.T) {
 	}
 }
 
+func TestHandleAccessLogISPCapAppliesAfterFilters(t *testing.T) {
+	app := newTestApp(t)
+	app.GeoLite = &GeoLite{} // no attribution: ensure even empty pages expose truncation
+	router := setupTestRouter(app)
+	token := createTestAdmin(t, app)
+	stamp := time.Now().Unix()
+	entries := make([]AccessLogEntry, 0, 904)
+	for i := range 901 {
+		entries = append(entries, AccessLogEntry{Timestamp: stamp, SiteID: 1, ClientIP: fmt.Sprintf("10.0.%d.%d", i/256, i%256), Method: "GET", Path: "/any", Status: 200})
+	}
+	entries = append(entries,
+		AccessLogEntry{Timestamp: stamp, SiteID: 1, ClientIP: "192.0.2.1", Method: "GET", Path: "/match_literal", Status: 404},
+		AccessLogEntry{Timestamp: stamp, SiteID: 1, ClientIP: "192.0.2.2", Method: "GET", Path: "/matchXliteral", Status: 404},
+		AccessLogEntry{Timestamp: stamp, SiteID: 1, ClientIP: "192.0.2.3", Method: "GET", Path: "/match_literal", Status: 200})
+	if err := app.DB.AddAccessLogs("node1", entries); err != nil {
+		t.Fatal(err)
+	}
+	ips, truncated, err := app.DB.DistinctClientIPs(t.Context(), 1, "node1", 0, 0, 404, "192.0.2.", "/match_")
+	if err != nil || truncated || len(ips) != 1 || ips[0] != "192.0.2.1" {
+		t.Fatalf("prefiltered candidates = %v truncated=%t err=%v", ips, truncated, err)
+	}
+	for query, wantTruncated := range map[string]bool{"isp=telecom": true, "isp=telecom&status=404&path=/match_&ip=192.0.2.": false} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodGet, "/api/access_logs?"+query, nil), token))
+		if w.Code != http.StatusOK {
+			t.Fatalf("query %q: %d %s", query, w.Code, w.Body)
+		}
+		body := decodeBody(t, w)
+		if _, fieldPresent := body["isp_truncated"]; fieldPresent != wantTruncated || (fieldPresent && body["isp_truncated"] != true) {
+			t.Fatalf("query %q: expected truncation=%t, body=%s", query, wantTruncated, w.Body)
+		}
+	}
+}
+
 func TestHandleAccessLogStatsEndpointDefaultsToLast24h(t *testing.T) {
 	app := newTestApp(t)
 	router := setupTestRouter(app)

@@ -2,7 +2,7 @@ let dashSSE = null;
 let dashAbortController = null;
 let dashRetryTimer = null;
 
-function renderDashboard() {
+function renderDashboard(view) {
   const page = document.getElementById('page-dashboard');
   page.innerHTML = `
     <h1 class="section-title fade-up">仪表盘</h1>
@@ -37,6 +37,27 @@ function renderDashboard() {
         <div class="stat-title">运行时长</div>
       </div>
     </div>
+    <section class="glass-card dash-trends fade-up stagger-4" aria-labelledby="dash-trends-title">
+      <header class="dash-trends-head">
+        <div>
+          <h2 class="glass-card-title" id="dash-trends-title">历史流量</h2>
+          <p id="dash-trends-note">仅含升级后已入库的 Master 与 Relay 流量，不含尚未上报的数据。时间使用 UTC。</p>
+        </div>
+        <div class="dash-trends-filters">
+          <label for="dash-trends-range">时间范围
+            <select class="form-select" id="dash-trends-range">
+              <option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option><option value="30d">最近 30 天</option>
+            </select>
+          </label>
+          <label for="dash-trends-site">统计站点
+            <select class="form-select" id="dash-trends-site" disabled><option value="">全部站点</option></select>
+          </label>
+        </div>
+      </header>
+      <p class="dash-trends-site-note" id="dash-trends-site-note" role="status" hidden></p>
+      <p class="dash-trends-status" id="dash-trends-status" role="status">正在读取历史流量…</p>
+      <div id="dash-trends-result" hidden></div>
+    </section>
     <div class="glass-card fade-up stagger-4">
       <div class="glass-card-header">
         <div class="glass-card-title"><span class="live-dot"></span>站点实时状态</div>
@@ -53,8 +74,112 @@ function renderDashboard() {
     </div>
   `;
 
+  const {updateSites, sitesUnavailable} = mountDashboardTrends(page, view);
   startDashSSE();
-  loadDashboardTable();
+  loadDashboardTable(view, updateSites, sitesUnavailable);
+}
+
+function mountDashboardTrends(page, view) {
+  const range = page.querySelector('#dash-trends-range');
+  const site = page.querySelector('#dash-trends-site');
+  const siteNote = page.querySelector('#dash-trends-site-note');
+  const status = page.querySelector('#dash-trends-status');
+  const result = page.querySelector('#dash-trends-result');
+  let latest = 0;
+
+  async function load() {
+    const request = ++latest;
+    const current = () => view.isCurrent() && request === latest;
+    result.hidden = true;
+    result.replaceChildren();
+    status.classList.remove('dash-trends-loaded');
+    status.textContent = '正在读取历史流量…';
+    try {
+      const trends = await API.dashboardTrends({range: range.value, site_id: site.value});
+      if (!current()) return;
+      if (!trends.has_data || !trends.points?.length) {
+        status.textContent = '这个时间范围暂无已入库流量。';
+        return;
+      }
+      renderTrendChart(result, trends);
+      status.textContent = `已加载历史流量，${trends.points.length} 个时间段。`;
+      status.classList.add('dash-trends-loaded');
+      result.hidden = false;
+    } catch {
+      if (current()) status.textContent = '历史流量加载失败，请切换时间范围或重新进入仪表盘。';
+    }
+  }
+
+  range.addEventListener('change', load);
+  site.addEventListener('change', load);
+  load();
+  return {
+    updateSites(sites) {
+      for (const item of sites) site.add(new Option(item.name, item.id));
+      site.disabled = sites.length === 0;
+    },
+    sitesUnavailable() {
+      siteNote.textContent = '站点列表加载失败，暂时只能查看全部站点。';
+      siteNote.hidden = false;
+    },
+  };
+}
+
+function formatTrendBytes(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+  const index = bytes >= 1 ? Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1) : 0;
+  return `${(bytes / 1024 ** index).toLocaleString('zh-CN', {maximumFractionDigits: 1})} ${units[index]}`;
+}
+
+function renderTrendChart(result, {points, bucket_seconds: bucketSeconds}) {
+  const value = (point, field) => Math.max(0, Number(point[field]) || 0);
+  const hourly = bucketSeconds === 3600;
+  const fmt = (point, compact = false) => {
+    const timestamp = new Date(point.start * 1000).toISOString();
+    const day = compact ? timestamp.slice(5, 10) : timestamp.slice(0, 10);
+    return hourly ? `${day} ${timestamp.slice(11, 16)}` : day;
+  };
+  const totals = {bytes_in: 0, bytes_out: 0};
+  let max = 0;
+  for (const point of points) {
+    for (const field of Object.keys(totals)) {
+      const n = value(point, field);
+      totals[field] += n;
+      max = Math.max(max, n);
+    }
+  }
+  const top = Math.max(max, 1);
+  const chartLine = field => points.map((p, i) => {
+    const x = points.length > 1 ? i * 800 / (points.length - 1) : 400;
+    const y = 154 - value(p, field) * 148 / top;
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  }).join(' ');
+  const byteNumber = new Intl.NumberFormat('zh-CN');
+
+  result.innerHTML = `
+    <div class="dash-trends-legend" role="group" aria-label="所选时间范围内流量">
+      <span><i class="dash-trends-key inbound" aria-hidden="true"></i>入站 <strong>${formatTrendBytes(totals.bytes_in)}</strong></span>
+      <span><i class="dash-trends-key outbound" aria-hidden="true"></i>出站 <strong>${formatTrendBytes(totals.bytes_out)}</strong></span>
+    </div>
+    <div class="dash-trends-chart" aria-hidden="true">
+      <div class="dash-trends-scale"><span>${formatTrendBytes(max)}</span><span>${formatTrendBytes(max / 2)}</span><span>0 B</span></div>
+      <svg viewBox="0 0 800 160" preserveAspectRatio="none" focusable="false">
+        <path class="dash-trends-grid" d="M0 6H800M0 80H800M0 154H800" vector-effect="non-scaling-stroke"/>
+        <polyline class="dash-trends-series inbound" points="${chartLine('bytes_in')}" vector-effect="non-scaling-stroke"/>
+        <polyline class="dash-trends-series outbound" points="${chartLine('bytes_out')}" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="dash-trends-times"><span>${fmt(points[0], true)}</span><span>${fmt(points[points.length - 1], true)}</span></div>
+    </div>
+    <details class="dash-trends-details">
+      <summary>查看${hourly ? '逐小时' : '逐日'}数据</summary>
+      <div class="dash-trends-scroll" role="region" aria-labelledby="dash-trends-caption" tabindex="0">
+        <table>
+          <caption id="dash-trends-caption">历史流量明细（UTC）</caption>
+          <thead><tr><th scope="col">时段起点</th><th scope="col">入站（字节）</th><th scope="col">出站（字节）</th></tr></thead>
+          <tbody>${points.map(point => `<tr><th scope="row">${fmt(point)}</th><td>${byteNumber.format(value(point, 'bytes_in'))}</td><td>${byteNumber.format(value(point, 'bytes_out'))}</td></tr>`).join('')}</tbody>
+        </table>
+      </div>
+    </details>`;
 }
 
 function startDashSSE() {
@@ -170,9 +295,11 @@ function stopDashSSE() {
   }
 }
 
-async function loadDashboardTable() {
+async function loadDashboardTable(view, onSites, onFailure) {
   try {
     const sites = await API.listSites();
+    if (!view?.isCurrent()) return;
+    onSites?.(sites || []);
     const tbody = document.getElementById('dash-table');
     if (!tbody) return;
 
@@ -192,12 +319,14 @@ async function loadDashboardTable() {
       </tr>
     `).join('');
   } catch (e) {
+    if (!view?.isCurrent()) return;
+    onFailure?.();
     console.error('Dashboard table load error:', e);
   }
 }
 
-async function loadDashboardData() {
-  loadDashboardTable();
+function loadDashboardData() {
+  loadDashboardTable(Router.view);
 }
 
 const uaClassMap = { passthrough: 'pill-gray', infuse: 'pill-blue', web: 'pill-green', client: 'pill-orange', custom: 'pill-purple' };
@@ -266,17 +395,15 @@ function geoCell(geo) {
   return `<div class="geo-main">${esc(place)}</div>${org ? `<div class="geo-sub">${esc(org)}</div>` : ''}`;
 }
 
-async function loadLogFilterSelects(siteSelId, nodeSelId) {
-  const [sites, relayData] = await Promise.all([API.listSites(), API.getRelayNodes()]);
-  const nodes = relayData.nodes || [];
-  const siteSel = document.getElementById(siteSelId);
-  const nodeSel = document.getElementById(nodeSelId);
-  if (sites && sites.length) {
-    siteSel.innerHTML = '<option value="">全部站点</option>' +
-      sites.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
+async function loadLogFilterSelects(siteSelect, nodeSelect, isCurrent) {
+  const [sites, relay] = await Promise.allSettled([API.listSites(), API.getRelayNodes()]);
+  if (!isCurrent()) return;
+  function addOption(select, label, value) {
+    const existing = Array.from(select.options).find(option => option.value === String(value));
+    if (existing) existing.textContent = label;
+    else select.add(new Option(label, value));
   }
-  if (nodes.length) {
-    nodeSel.innerHTML = '<option value="">全部节点</option>' +
-      nodes.map(n => `<option value="${esc(n.name)}">${esc(n.name)}</option>`).join('');
-  }
+  for (const site of sites.value || []) addOption(siteSelect, site.name, site.id);
+  for (const node of relay.value?.nodes || []) addOption(nodeSelect, node.name, node.name);
+  if (sites.status === 'rejected' || relay.status === 'rejected') throw new Error('部分筛选选项加载失败');
 }

@@ -43,6 +43,7 @@ const API = {
 
   // Dashboard
   dashboard() { return this.request('GET', '/api/dashboard'); },
+  dashboardTrends(params) { return this.request('GET', '/api/dashboard/trends?' + qs(params)); },
 
   // Sites
   listSites() { return this.request('GET', '/api/sites'); },

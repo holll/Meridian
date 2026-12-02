@@ -21,6 +21,7 @@ BACKUP_DIR="${MERIDIAN_BACKUP_DIR:-/opt/meridian-backups}"
 SERVICE_FILE="${MERIDIAN_SERVICE_FILE:-/etc/systemd/system/meridian.service}"
 SERVICE_NAME="${MERIDIAN_SERVICE_NAME:-meridian}"
 BIN_NAME="meridian"
+SERVICE_USER="meridian"
 ROOT_GROUP="${MERIDIAN_ROOT_GROUP:-$(id -gn 0 2>/dev/null || printf 'root')}"
 
 while [ "$INSTALL_DIR" != "/" ] && [[ "$INSTALL_DIR" == */ ]]; do INSTALL_DIR="${INSTALL_DIR%/}"; done
@@ -36,7 +37,9 @@ ROOT_PREFIX=()
 UPDATE_TMP_DIR=""
 UPDATE_WAS_ACTIVE=0
 UPDATE_BINARY_CHANGED=0
+UPDATE_UNIT_CHANGED=0
 UPDATE_TRANSACTION=0
+OPERATION_LOCK_FD=""
 PASSWORD_TMP_DIR=""
 PASSWORD_SNAPSHOT_DIR=""
 PASSWORD_DB_PATH=""
@@ -71,12 +74,100 @@ as_root() {
     "${ROOT_PREFIX[@]}" "$@"
 }
 
+# Hold the directory inode open for the entire invocation. Unlike a PID lock
+# file this neither leaves a stale lock nor lets concurrent operations unlink it.
+lock_install_directory() {
+    local create="${1:-0}" owner mode
+    detect_platform >/dev/null || exit 1
+    need_cmd flock
+    need_cmd realpath
+    [[ "$INSTALL_DIR" = /* && "$INSTALL_DIR" != / ]] || fail "安装目录必须是非根绝对路径"
+    [ "$(realpath -m -- "$INSTALL_DIR")" = "$INSTALL_DIR" ] || fail "安装目录不得经由符号链接"
+    if ! as_root test -d "$INSTALL_DIR"; then
+        [ "$create" = 1 ] || fail "找不到安装目录: $INSTALL_DIR"
+        as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$INSTALL_DIR"
+    fi
+    read -r owner mode < <(as_root stat -c '%u %a' -- "$INSTALL_DIR")
+    if ! [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$mode & 0022) != 0 )); then
+        fail "安装目录必须由 root 所有且不能供其他账号写入: $INSTALL_DIR"
+    fi
+    exec {OPERATION_LOCK_FD}<"$INSTALL_DIR" || fail "无法打开安装目录锁"
+    flock -n "$OPERATION_LOCK_FD" || fail "正在执行另一项安装、更新、改密或卸载操作"
+}
+
+atomic_install_file() {
+    local source="$1" destination="$2" mode="$3" stage
+    stage=$(as_root mktemp "${destination}.stage.XXXXXXXX") || return 1
+    if ! as_root install -o root -g "$ROOT_GROUP" -m "$mode" -- "$source" "$stage" \
+        || ! as_root mv -fT -- "$stage" "$destination"; then
+        as_root rm -f -- "$stage"
+        return 1
+    fi
+}
+
 is_systemd() {
     [ "$(uname -s)" = "Linux" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
 service_is_active() {
     is_systemd && systemctl is-active --quiet "$SERVICE_NAME"
+}
+
+ensure_service_account() {
+    need_cmd getent
+    need_cmd useradd
+    local shell=/usr/sbin/nologin
+    [ -x "$shell" ] || shell=/sbin/nologin
+    [ -x "$shell" ] || fail "找不到 nologin，无法创建专用服务账号"
+    if ! getent passwd "$SERVICE_USER" >/dev/null; then
+        # Never attach the service to a pre-existing unrelated group.
+        ! getent group "$SERVICE_USER" >/dev/null || fail "服务组 $SERVICE_USER 已存在但缺少对应用户"
+        as_root useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$shell" "$SERVICE_USER"
+    fi
+    if ! [ "$(id -u "$SERVICE_USER")" -ne 0 ] || [ "$(id -gn "$SERVICE_USER")" != "$SERVICE_USER" ] \
+        || [ "$(getent passwd "$SERVICE_USER" | cut -d: -f7)" != "$shell" ]; then
+        fail "账号 $SERVICE_USER 不是预期的非 root、不可登录专用账号"
+    fi
+}
+
+prepare_service_data() {
+    ensure_service_account
+    local data_root install_root db_path path suffix
+    data_root=$(realpath -e -- "$DATA_DIR") || fail "无法解析数据目录"
+    install_root=$(realpath -m -- "$INSTALL_DIR") || fail "无法解析二进制目录"
+    [ "$data_root" = "$DATA_DIR" ] || fail "数据目录不得经由符号链接: $DATA_DIR"
+    case "$install_root/" in "$data_root/"*) fail "Master 二进制目录不得放在可写的数据目录中" ;; esac
+    # Root owns the directory and .env. The sticky bit prevents the service
+    # account from replacing root-owned entries while allowing SQLite sidecars.
+    as_root chown "root:$SERVICE_USER" "$DATA_DIR"
+    # Keep search permission for a Relay under the legacy /opt/meridian/relay layout.
+    as_root chmod 1771 "$DATA_DIR"
+    as_root chown "root:$ROOT_GROUP" "$(env_file_path)"
+    as_root chmod 0600 "$(env_file_path)"
+    db_path=$(read_env_value DB_PATH)
+    db_path=${db_path:-meridian.db}
+    [[ "$db_path" = /* ]] || db_path="$DATA_DIR/$db_path"
+    validate_db_path "$db_path" || fail "不安全的 DB_PATH: $db_path"
+    if [ "$(dirname -- "$db_path")" = "$DATA_DIR" ]; then
+        for suffix in '' -wal -shm -journal; do
+            path="${db_path}${suffix}"
+            as_root test -L "$path" && fail "拒绝接管符号链接: $path"
+            if as_root test -e "$path"; then
+                as_root test -f "$path" || fail "不是普通文件: $path"
+                [ "$(as_root stat -c %h -- "$path")" = 1 ] || fail "拒绝接管有额外硬链接的文件: $path"
+                as_root chown "$SERVICE_USER:$SERVICE_USER" "$path"
+                as_root chmod 0600 "$path"
+            fi
+        done
+    fi
+    path="${DATA_DIR}/access.log"
+    as_root test -L "$path" && fail "拒绝接管符号链接: $path"
+    if as_root test -e "$path"; then
+        as_root test -f "$path" || fail "不是普通文件: $path"
+        [ "$(as_root stat -c %h -- "$path")" = 1 ] || fail "拒绝接管有额外硬链接的文件: $path"
+        as_root chown "$SERVICE_USER:$SERVICE_USER" "$path"
+        as_root chmod 0600 "$path"
+    fi
 }
 
 ask_yes_no() {
@@ -157,7 +248,7 @@ detect_platform() {
     arch=$(uname -m)
     case "$os" in
         linux) os="linux" ;;
-        darwin) os="darwin" ;;
+        darwin) fail "没有 macOS 预编译安装包，请从源码构建" ;;
         *) fail "不支持的操作系统: $os" ;;
     esac
     case "$arch" in
@@ -182,9 +273,18 @@ resolve_latest_version() {
     printf '%s\n' "$version"
 }
 
+trusted_installed_binary() {
+    local path="$INSTALL_DIR/$BIN_NAME" owner mode
+    [ -f "$path" ] && [ -x "$path" ] && [ ! -L "$path" ] || return 1
+    read -r owner mode < <(as_root stat -c '%u %a' -- "$path") || return 1
+    [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 0022) == 0 ))
+}
+
 get_current_version() {
-    if [ -x "${INSTALL_DIR}/${BIN_NAME}" ]; then
+    if trusted_installed_binary; then
         "${INSTALL_DIR}/${BIN_NAME}" --version 2>/dev/null || printf '已安装（版本未知）\n'
+    elif [ -e "${INSTALL_DIR}/${BIN_NAME}" ]; then
+        printf '已安装（未执行不受信任的二进制）\n'
     else
         printf '\n'
     fi
@@ -237,10 +337,14 @@ env_has_key() {
 }
 
 install_env_file() {
-    local source_file="$1" env_file
+    local source_file="$1" env_file new_file
     env_file=$(env_file_path)
-    as_root install -o root -g "$ROOT_GROUP" -m 0600 "$source_file" "${env_file}.new"
-    as_root mv -f "${env_file}.new" "$env_file"
+    new_file=$(as_root mktemp "${DATA_DIR}/.env.XXXXXXXX") || return 1
+    if ! as_root install -o root -g "$ROOT_GROUP" -m 0600 "$source_file" "$new_file" \
+        || ! as_root mv -fT -- "$new_file" "$env_file"; then
+        as_root rm -f -- "$new_file"
+        return 1
+    fi
 }
 
 write_rotated_env() {
@@ -256,25 +360,35 @@ write_rotated_env() {
 read_config_port() {
     local configured
     configured=$(read_env_value PORT)
-    if [[ "$configured" =~ ^[0-9]+$ ]] && [ "$configured" -ge 1 ] && [ "$configured" -le 65535 ]; then
-        printf '%s\n' "$configured"
-    else
-        printf '9090\n'
-    fi
+    configured=${configured:-9090}
+    [[ "$configured" =~ ^[0-9]{1,5}$ ]] && ((10#$configured >= 1 && 10#$configured <= 65535)) || return 1
+    printf '%d\n' "$((10#$configured))"
 }
 
 health_url() {
-    printf 'http://localhost:%s/api/auth/check\n' "$(read_config_port)"
+    local address port
+    port=$(read_config_port) || return 1
+    address=$(read_env_value PANEL_BIND_ADDR)
+    case "$address" in
+        ''|0.0.0.0) address=127.0.0.1 ;;
+        ::) address='[::1]' ;;
+        *:*) [[ "$address" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1; address="[$address]" ;;
+        *) [[ "$address" =~ ^[0-9.]+$ ]] || return 1 ;;
+    esac
+    printf 'http://%s:%s/api/auth/check\n' "$address" "$port"
 }
 
 wait_for_health() {
-    local attempts="${1:-20}" url code i
+    local attempts="${1:-20}" url code i panel_host
+    local host_header=()
     command -v curl >/dev/null 2>&1 || return 1
-    url=$(health_url)
+    url=$(health_url) || { warn "无法解析 .env 中的 Master 监听地址或端口" >&2; return 1; }
+    panel_host=$(read_env_value PANEL_HOST)
+    [ -z "$panel_host" ] || host_header=(-H "Host: $panel_host")
     for ((i = 1; i <= attempts; i++)); do
-        code=$(curl --noproxy '*' --proto '=http' --connect-timeout 1 --max-time 2 \
-            -sS -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)
-        [ "$code" = "200" ] && return 0
+        code=$(curl --noproxy '*' --globoff --proto '=http' --connect-timeout 1 --max-time 2 \
+            "${host_header[@]}" -sS -o /dev/null -w '%{http_code}' -- "$url" 2>/dev/null || true)
+        [ "$code" = "200" ] && service_is_active && return 0
         sleep 1
     done
     return 1
@@ -284,7 +398,9 @@ prepare_data_and_config() {
     local tmp_dir="$1" env_file secret env_tmp
     validate_data_dir
     env_file=$(env_file_path)
-    as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$DATA_DIR"
+    as_root test -L "$DATA_DIR" && fail "拒绝使用符号链接数据目录: $DATA_DIR"
+    as_root test -d "$DATA_DIR" || as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$DATA_DIR"
+    as_root test -L "$env_file" && fail "拒绝修改符号链接形式的配置文件: $env_file"
 
     if ! as_root test -f "$env_file"; then
         secret=$(generate_secret)
@@ -296,13 +412,12 @@ prepare_data_and_config() {
         install_env_file "$env_tmp"
         ok "已创建安全配置: $env_file"
     else
-        as_root test -L "$env_file" && fail "拒绝修改符号链接形式的配置文件: $env_file"
         info "保留现有配置: $env_file"
     fi
 }
 
 write_systemd_service() {
-    local tmp_dir="$1" service_tmp
+    local tmp_dir="$1" enable="${2:-1}" service_tmp
     is_systemd || return 0
     service_tmp="${tmp_dir}/meridian.service"
     cat > "$service_tmp" <<SVCEOF
@@ -313,19 +428,36 @@ After=network-online.target
 
 [Service]
 Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+UMask=0077
+Environment="GEOLITE_DB_DIR=${DATA_DIR}/geolite"
 EnvironmentFile=${DATA_DIR}/.env
 ExecStart=${INSTALL_DIR}/${BIN_NAME}
 WorkingDirectory=${DATA_DIR}
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${DATA_DIR}
+CapabilityBoundingSet=
 LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 SVCEOF
-    as_root install -o root -g root -m 0644 "$service_tmp" "$SERVICE_FILE"
+    atomic_install_file "$service_tmp" "$SERVICE_FILE" 0644
     as_root systemctl daemon-reload
-    as_root systemctl enable "$SERVICE_NAME" >/dev/null
+    if [ "$enable" = 1 ]; then as_root systemctl enable "$SERVICE_NAME" >/dev/null; fi
+}
+
+legacy_installer_unit() {
+    is_systemd && as_root grep -Fqx 'Description=Meridian Emby reverse proxy management panel' "$SERVICE_FILE" \
+        && as_root grep -Fqx "ExecStart=${INSTALL_DIR}/${BIN_NAME}" "$SERVICE_FILE" \
+        && as_root grep -Fqx "EnvironmentFile=${DATA_DIR}/.env" "$SERVICE_FILE" \
+        && ! as_root grep -Eq '^[[:space:]]*(User|Group)=' "$SERVICE_FILE"
 }
 
 ensure_no_manual_process() {
@@ -359,27 +491,35 @@ create_backup_archive() {
 }
 
 restore_previous_binary() {
-    [ -f "$PREVIOUS_BIN" ] || return 1
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$PREVIOUS_BIN" "${INSTALL_DIR}/${BIN_NAME}.rollback"
-    as_root mv -f "${INSTALL_DIR}/${BIN_NAME}.rollback" "${INSTALL_DIR}/${BIN_NAME}"
+    as_root test -f "$PREVIOUS_BIN" || return 1
+    atomic_install_file "$PREVIOUS_BIN" "$INSTALL_DIR/$BIN_NAME" 0755
 }
 
 cleanup_update_transaction() {
-    local exit_code=$?
+    local exit_code=$? rollback_failed=0
+    trap - EXIT INT TERM
     if [ "$exit_code" -ne 0 ] && [ "$UPDATE_TRANSACTION" = "1" ]; then
         warn "更新中断，正在恢复更新前的二进制和服务状态..."
-        if [ "$UPDATE_BINARY_CHANGED" = "1" ]; then
-            restore_previous_binary || true
-        fi
         if is_systemd; then
-            if [ "$UPDATE_WAS_ACTIVE" = "1" ]; then
-                as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-            else
-                as_root systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-            fi
+            as_root systemctl stop "$SERVICE_NAME" || rollback_failed=1
         fi
-        UPDATE_TRANSACTION=0
-        UPDATE_BINARY_CHANGED=0
+        if [ "$UPDATE_BINARY_CHANGED" = "1" ]; then
+            restore_previous_binary || rollback_failed=1
+        fi
+        if is_systemd && [ "$UPDATE_UNIT_CHANGED" = "1" ]; then
+            atomic_install_file "$UPDATE_TMP_DIR/previous.service" "$SERVICE_FILE" 0644 \
+                && as_root systemctl daemon-reload || rollback_failed=1
+        fi
+        if [ "$rollback_failed" = 0 ] && [ "$UPDATE_WAS_ACTIVE" = "1" ]; then
+            as_root systemctl start "$SERVICE_NAME" && wait_for_health 20 || rollback_failed=1
+        fi
+        if [ "$rollback_failed" = 0 ]; then
+            ok "已恢复更新前的程序及服务状态（更新失败）"
+        else
+            warn "回滚未通过，请检查服务日志和上一版二进制: $PREVIOUS_BIN"
+            warn "保留更新暂存目录: $UPDATE_TMP_DIR；升级前备份: ${LAST_BACKUP_PATH:-无}"
+            return "$exit_code"
+        fi
     fi
     if [ -n "$UPDATE_TMP_DIR" ] && [ -d "$UPDATE_TMP_DIR" ] && [ "$UPDATE_TMP_DIR" != "/" ]; then
         rm -rf -- "$UPDATE_TMP_DIR"
@@ -402,6 +542,7 @@ do_install() {
     need_cmd sed
     need_cmd tr
     init_privilege
+    lock_install_directory 1
     validate_data_dir
     validate_backup_dir
 
@@ -415,10 +556,11 @@ do_install() {
     chmod 0700 "$tmp_dir"
     download_release_binary "$version" "$tmp_dir"
     prepare_data_and_config "$tmp_dir"
-    write_systemd_service "$tmp_dir"
-    as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$INSTALL_DIR"
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "${current_binary}.new"
-    as_root mv -f "${current_binary}.new" "$current_binary"
+    if is_systemd; then
+        prepare_service_data
+        write_systemd_service "$tmp_dir"
+    fi
+    atomic_install_file "$DOWNLOADED_BINARY" "$current_binary" 0755
 
     if is_systemd; then
         if ! as_root systemctl restart "$SERVICE_NAME" || ! wait_for_health 20; then
@@ -434,7 +576,7 @@ do_install() {
     rm -rf -- "$tmp_dir"
 
     printf '\n%s\n' "Meridian ${version} 安装完成"
-    printf '  面板地址: http://服务器IP:%s\n' "$(read_config_port)"
+    printf '  本机面板: http://localhost:%s（远程访问请先配置独立 PANEL_HOST 或使用 SSH 转发）\n' "$(read_config_port)"
     printf '  数据目录: %s\n' "$DATA_DIR"
     if [ -n "$INITIAL_SETUP_TOKEN" ]; then
         printf "  ${YELLOW}首次初始化令牌（请立即保存）:${NC} ${BOLD}%s${NC}\n" "$INITIAL_SETUP_TOKEN"
@@ -442,17 +584,23 @@ do_install() {
 }
 
 do_update() {
-    local current_binary="${INSTALL_DIR}/${BIN_NAME}" current_version latest_version should_stop_after=0 tmp_dir
-    [ -x "$current_binary" ] || fail "Meridian 尚未安装，请先运行 install"
+    local current_binary="${INSTALL_DIR}/${BIN_NAME}" current_version latest_version migrate_unit=0 tmp_dir
     need_cmd curl
     need_cmd tar
     need_cmd mktemp
     init_privilege
+    lock_install_directory
+    trusted_installed_binary || fail "找不到 root 管理且不可由其他用户修改的 Meridian 二进制"
     is_systemd && [ ! -f "$SERVICE_FILE" ] \
         && fail "找不到 Meridian systemd 服务，请重新运行 install 修复安装"
     current_version=$(get_current_version)
     latest_version=$(resolve_latest_version)
-    if [ "$current_version" = "$latest_version" ]; then
+    if valid_version "$current_version" && [ "$current_version" != "$latest_version" ] \
+        && [ "$(printf '%s\n' "$latest_version" "$current_version" | sort -V | tail -n 1)" = "$current_version" ]; then
+        fail "已安装版本 $current_version 比最新发布 $latest_version 更新；拒绝自动降级"
+    fi
+    if legacy_installer_unit; then migrate_unit=1; fi
+    if [ "$current_version" = "$latest_version" ] && [ "$migrate_unit" = "0" ]; then
         ok "当前已是最新版本: $latest_version"
         return 0
     fi
@@ -460,51 +608,51 @@ do_update() {
     tmp_dir=$(mktemp -d)
     chmod 0700 "$tmp_dir"
     UPDATE_TMP_DIR="$tmp_dir"
-    download_release_binary "$latest_version" "$tmp_dir"
-    prepare_data_and_config "$tmp_dir"
-
-    UPDATE_TRANSACTION=1
     trap cleanup_update_transaction EXIT
     trap abort_update_transaction INT TERM
+    download_release_binary "$latest_version" "$tmp_dir"
+    if ! as_root test -f "$(env_file_path)" || as_root test -L "$(env_file_path)"; then
+        fail "更新需要现有的常规 .env 文件；不会创建或覆盖生产配置"
+    fi
 
     if is_systemd; then
-        if service_is_active; then
-            UPDATE_WAS_ACTIVE=1
-        else
-            should_stop_after=1
-        fi
+        if service_is_active; then UPDATE_WAS_ACTIVE=1; fi
+        UPDATE_TRANSACTION=1
         as_root systemctl stop "$SERVICE_NAME"
     else
         ensure_no_manual_process
+        UPDATE_TRANSACTION=1
     fi
     if ! create_backup_archive "pre-${latest_version}"; then
         fail "升级前一致性备份失败，现有程序未被替换"
     fi
     ok "升级前备份已创建: $LAST_BACKUP_PATH"
 
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$current_binary" "${PREVIOUS_BIN}.new"
-    as_root mv -f "${PREVIOUS_BIN}.new" "$PREVIOUS_BIN"
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "${current_binary}.new"
-    as_root mv -f "${current_binary}.new" "$current_binary"
+    if [ "$migrate_unit" = "1" ]; then
+        as_root cp -- "$SERVICE_FILE" "$tmp_dir/previous.service"
+        prepare_service_data
+        UPDATE_UNIT_CHANGED=1
+        write_systemd_service "$tmp_dir" 0
+    fi
+    atomic_install_file "$current_binary" "$PREVIOUS_BIN" 0755
+    # Mark before replacement so an interrupt immediately after rename still rolls back.
     UPDATE_BINARY_CHANGED=1
+    atomic_install_file "$DOWNLOADED_BINARY" "$current_binary" 0755
 
     if is_systemd; then
-        as_root systemctl restart "$SERVICE_NAME"
-        if ! wait_for_health 20; then
-            warn "新版本健康检查失败，正在自动回滚..."
-            restore_previous_binary
-            UPDATE_BINARY_CHANGED=0
-            as_root systemctl restart "$SERVICE_NAME"
-            wait_for_health 20 || fail "新版本与回滚版本均未通过健康检查"
-            fail "新版本启动失败，已恢复上一版本"
+        if ! as_root systemctl start "$SERVICE_NAME" || ! wait_for_health 20; then
+            fail "新版本启动或健康检查失败"
         fi
-        if [ "$should_stop_after" = "1" ]; then
+        if [ "$UPDATE_WAS_ACTIVE" = "0" ]; then
             as_root systemctl stop "$SERVICE_NAME"
         fi
+    else
+        warn "已替换二进制；无 systemd，未验证启动。请手动启动并检查服务。"
     fi
 
     UPDATE_TRANSACTION=0
     UPDATE_BINARY_CHANGED=0
+    UPDATE_UNIT_CHANGED=0
     UPDATE_TMP_DIR=""
     rm -rf -- "$tmp_dir"
     trap - EXIT INT TERM
@@ -552,18 +700,16 @@ restore_auth_snapshot() {
             as_root cp -p -- "$source" "${db_path}${suffix}"
         fi
     done
-    as_root cp -p -- "${snapshot_dir}/env" "$(env_file_path)"
+    install_env_file "${snapshot_dir}/env"
 }
 
-fix_database_permissions() {
-    local db_path="$1" suffix file
-    for suffix in "" "-wal" "-shm" "-journal"; do
-        file="${db_path}${suffix}"
-        if as_root test -e "$file"; then
-            as_root chown root:"$ROOT_GROUP" "$file"
-            as_root chmod 0600 "$file"
-        fi
-    done
+reset_database_password() {
+    local user="$1" binary="$2" db_path="$3"
+    if [ "$user" = root ]; then
+        as_root "$binary" admin reset-password --db "$db_path" --password-stdin
+    else
+        as_root runuser -u "$user" -- "$binary" admin reset-password --db "$db_path" --password-stdin
+    fi
 }
 
 cleanup_password_transaction() {
@@ -575,7 +721,6 @@ cleanup_password_transaction() {
         if ! restore_auth_snapshot "$PASSWORD_SNAPSHOT_DIR" "$PASSWORD_DB_PATH" >/dev/null 2>&1; then
             warn "自动恢复凭据失败，请使用备份手动恢复: ${LAST_BACKUP_PATH:-<unknown>}"
         fi
-        fix_database_permissions "$PASSWORD_DB_PATH" >/dev/null 2>&1 || true
         if ! as_root systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 \
             || ! wait_for_health 20 >/dev/null 2>&1; then
             warn "凭据已尝试恢复，但 Meridian 未通过健康检查，请检查服务日志"
@@ -596,12 +741,17 @@ abort_password_transaction() {
 
 do_password() {
     local password password_again length db_path tmp_dir snapshot_dir rotated_env new_secret mutated=0
-    local current_binary="${INSTALL_DIR}/${BIN_NAME}"
+    local current_binary="${INSTALL_DIR}/${BIN_NAME}" unit_user
     [ -x "$current_binary" ] || fail "Meridian 尚未安装"
     is_systemd || fail "自动修改密码要求 Meridian 由 systemd 管理"
     init_privilege
+    lock_install_directory
+    trusted_installed_binary || fail "找不到可信的 Meridian 二进制"
     [ -f "$SERVICE_FILE" ] || fail "找不到 Meridian systemd 服务，请重新运行 install 修复安装"
     need_cmd tar
+    unit_user=$(as_root systemctl show --property=User --value "$SERVICE_NAME")
+    unit_user=${unit_user:-root}
+    [ "$unit_user" = root ] || need_cmd runuser
     IFS= read -r -s -p "请输入新管理员密码（12-72 字节）: " password
     printf '\n'
     IFS= read -r -s -p "请再次输入新密码: " password_again
@@ -614,7 +764,8 @@ do_password() {
     fi
 
     db_path=$(read_env_value DB_PATH)
-    [ -n "$db_path" ] || db_path="${DATA_DIR}/meridian.db"
+    db_path=${db_path:-meridian.db}
+    [[ "$db_path" = /* ]] || db_path="$DATA_DIR/$db_path"
     validate_db_path "$db_path" || fail "DB_PATH 不是安全的绝对数据库路径"
     as_root test -L "$db_path" && fail "拒绝修改符号链接形式的数据库"
     as_root test -f "$db_path" || fail "数据库不存在: $db_path"
@@ -640,7 +791,7 @@ do_password() {
 
     new_secret=$(generate_secret)
     write_rotated_env "$new_secret" "$rotated_env"
-    if printf '%s\n' "$password" | as_root "$current_binary" admin reset-password --db "$db_path" --password-stdin; then
+    if printf '%s\n' "$password" | reset_database_password "$unit_user" "$current_binary" "$db_path"; then
         mutated=1
     fi
     unset password password_again
@@ -648,8 +799,7 @@ do_password() {
         fail "管理员密码修改失败，将自动恢复旧密码与 JWT 配置"
     fi
 
-    if ! install_env_file "$rotated_env" || ! fix_database_permissions "$db_path" \
-        || ! as_root systemctl restart "$SERVICE_NAME" || ! wait_for_health 20; then
+    if ! install_env_file "$rotated_env" || ! as_root systemctl restart "$SERVICE_NAME" || ! wait_for_health 20; then
         warn "重启或健康检查失败，正在恢复旧密码与 JWT 配置..."
         fail "密码修改失败，将自动执行凭据回滚"
     fi
@@ -679,6 +829,7 @@ do_uninstall() {
         ask_yes_no "确认卸载 Meridian？" 0 || { info "已取消"; return 0; }
     fi
 
+    lock_install_directory
     [ "$remove_data" = "0" ] || validate_data_dir
 
     if is_systemd && [ -f "$SERVICE_FILE" ]; then

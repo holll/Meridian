@@ -135,6 +135,7 @@ func (d *DB) migrateOnce() error {
 		recorded_at DATETIME NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_traffic_site_time ON traffic_logs(site_id, recorded_at);
+	CREATE INDEX IF NOT EXISTS idx_traffic_utc_time ON traffic_logs(recorded_at) WHERE substr(recorded_at, 11, 1) = 'T';
 	`); err != nil {
 		return err
 	}
@@ -257,6 +258,10 @@ func (d *DB) migrateOnce() error {
 		}
 	}
 
+	if err := canonicalizeStoredSitePrefixes(ctx, conn); err != nil {
+		return err
+	}
+
 	// Migration: add relay_nodes table
 	if _, err := conn.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS relay_nodes (
@@ -268,7 +273,13 @@ func (d *DB) migrateOnce() error {
 			last_seen   INTEGER NOT NULL DEFAULT 0,
 			traffic_in  INTEGER NOT NULL DEFAULT 0,
 			traffic_out INTEGER NOT NULL DEFAULT 0
-		)
+		);
+		CREATE TABLE IF NOT EXISTS relay_traffic_ack (
+			relay_name TEXT NOT NULL,
+			epoch TEXT NOT NULL,
+			last_sequence INTEGER NOT NULL,
+			PRIMARY KEY (relay_name, epoch)
+		);
 	`); err != nil {
 		return err
 	}
@@ -480,16 +491,67 @@ func (d *DB) ListSites() ([]Site, error) {
 	return sites, nil
 }
 
+const siteColumns = "id, name, path_prefix, target_url, playback_target_url, playback_mode, stream_hosts, ua_mode, custom_user_agent, custom_client, custom_version, enabled, traffic_quota, traffic_used, speed_limit, created_at, updated_at"
+
 func (d *DB) GetSite(id int64) (*Site, error) {
+	return scanSite(d.DB.QueryRow("SELECT "+siteColumns+" FROM sites WHERE id=?", id))
+}
+
+func scanSite(row interface{ Scan(...any) error }) (*Site, error) {
 	var s Site
 	var enabled int
-	err := d.DB.QueryRow("SELECT id, name, path_prefix, target_url, playback_target_url, playback_mode, stream_hosts, ua_mode, custom_user_agent, custom_client, custom_version, enabled, traffic_quota, traffic_used, speed_limit, created_at, updated_at FROM sites WHERE id=?", id).
-		Scan(&s.ID, &s.Name, &s.PathPrefix, &s.TargetURL, &s.PlaybackTargetURL, &s.PlaybackMode, &s.StreamHosts, &s.UAMode, &s.CustomUserAgent, &s.CustomClient, &s.CustomVersion, &enabled, &s.TrafficQuota, &s.TrafficUsed, &s.SpeedLimit, &s.CreatedAt, &s.UpdatedAt)
+	err := row.Scan(&s.ID, &s.Name, &s.PathPrefix, &s.TargetURL, &s.PlaybackTargetURL, &s.PlaybackMode, &s.StreamHosts, &s.UAMode, &s.CustomUserAgent, &s.CustomClient, &s.CustomVersion, &enabled, &s.TrafficQuota, &s.TrafficUsed, &s.SpeedLimit, &s.CreatedAt, &s.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	s.Enabled = enabled == 1
 	return &s, nil
+}
+
+func canonicalizeStoredSitePrefixes(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, "SELECT id, path_prefix FROM sites ORDER BY id")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := make(map[string]int64)
+	type change struct {
+		id     int64
+		prefix string
+	}
+	var changes []change
+	for rows.Next() {
+		var id int64
+		var original string
+		if err := rows.Scan(&id, &original); err != nil {
+			return err
+		}
+		prefix, err := normalizePathPrefix(original)
+		if err != nil {
+			// Existing unrelated corrupt configuration remains visible for
+			// repair; do not make every healthy site fail to start.
+			continue
+		}
+		if prior, exists := seen[prefix]; exists {
+			return fmt.Errorf("canonicalize path_prefix: sites %d and %d both use %q; rename one prefix before starting Meridian", prior, id, prefix)
+		}
+		seen[prefix] = id
+		if prefix != original {
+			changes = append(changes, change{id, prefix})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, change := range changes {
+		if _, err := conn.ExecContext(ctx, "UPDATE sites SET path_prefix=? WHERE id=?", change.prefix, change.id); err != nil {
+			return fmt.Errorf("canonicalize site %d path_prefix: %w", change.id, err)
+		}
+	}
+	return nil
 }
 
 func (d *DB) CreateSite(name string, pathPrefix string, targetURL, playbackTargetURL, playbackMode, streamHosts, uaMode string, quota int64, speedLimit int) (*Site, error) {
@@ -514,22 +576,44 @@ func (d *DB) CreateSiteWithCustomUA(name string, pathPrefix string, targetURL, p
 }
 
 func (d *DB) CreateSiteRecord(site Site) (*Site, error) {
+	return d.createSiteRecord(context.Background(), site)
+}
+
+func (d *DB) createSiteRecord(ctx context.Context, site Site) (*Site, error) {
+	var err error
+	if site.PathPrefix, err = normalizePathPrefix(site.PathPrefix); err != nil {
+		return nil, err
+	}
 	if site.StreamHosts == "" {
 		site.StreamHosts = "[]"
 	}
-	res, err := d.DB.Exec(
-		"INSERT INTO sites (name, path_prefix, target_url, playback_target_url, playback_mode, stream_hosts, ua_mode, custom_user_agent, custom_client, custom_version, traffic_quota, speed_limit) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+	return d.writeSiteRecord(ctx,
+		"INSERT INTO sites (name, path_prefix, target_url, playback_target_url, playback_mode, stream_hosts, ua_mode, custom_user_agent, custom_client, custom_version, traffic_quota, speed_limit) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING "+siteColumns,
 		site.Name, site.PathPrefix, site.TargetURL, site.PlaybackTargetURL, site.PlaybackMode, site.StreamHosts, site.UAMode, site.CustomUserAgent, site.CustomClient, site.CustomVersion, site.TrafficQuota, site.SpeedLimit,
 	)
-	if err != nil {
-		return nil, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	return d.GetSite(id)
 }
+
+func (d *DB) writeSiteRecord(ctx context.Context, query string, args ...any) (*Site, error) {
+	tx, err := d.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	stored, err := scanSite(tx.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		var sqliteErr *sqlite.Error
+		if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE && strings.Contains(sqliteErr.Error(), "sites.path_prefix") {
+			return nil, errSitePathConflict
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return stored, nil
+}
+
+var errSitePathConflict = errors.New("path_prefix 已被其他站点使用")
 
 func (d *DB) UpdateSite(id int64, name string, pathPrefix string, targetURL, playbackTargetURL, playbackMode, streamHosts, uaMode string, quota int64, speedLimit int) error {
 	return d.UpdateSiteWithCustomUA(id, name, pathPrefix, targetURL, playbackTargetURL, playbackMode, streamHosts, uaMode, "", "", "", quota, speedLimit)
@@ -554,26 +638,42 @@ func (d *DB) UpdateSiteWithCustomUA(id int64, name string, pathPrefix string, ta
 }
 
 func (d *DB) UpdateSiteRecord(site Site) error {
-	if site.StreamHosts == "" {
-		site.StreamHosts = "[]"
-	}
-	_, err := d.DB.Exec(
-		"UPDATE sites SET name=?, path_prefix=?, target_url=?, playback_target_url=?, playback_mode=?, stream_hosts=?, ua_mode=?, custom_user_agent=?, custom_client=?, custom_version=?, traffic_quota=?, speed_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-		site.Name, site.PathPrefix, site.TargetURL, site.PlaybackTargetURL, site.PlaybackMode, site.StreamHosts, site.UAMode, site.CustomUserAgent, site.CustomClient, site.CustomVersion, site.TrafficQuota, site.SpeedLimit, site.ID,
-	)
+	_, err := d.updateSiteRecord(context.Background(), site)
 	return err
 }
 
+func (d *DB) updateSiteRecord(ctx context.Context, site Site) (*Site, error) {
+	var err error
+	if site.PathPrefix, err = normalizePathPrefix(site.PathPrefix); err != nil {
+		return nil, err
+	}
+	if site.StreamHosts == "" {
+		site.StreamHosts = "[]"
+	}
+	return d.writeSiteRecord(ctx,
+		"UPDATE sites SET name=?, path_prefix=?, target_url=?, playback_target_url=?, playback_mode=?, stream_hosts=?, ua_mode=?, custom_user_agent=?, custom_client=?, custom_version=?, traffic_quota=?, speed_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=? RETURNING "+siteColumns,
+		site.Name, site.PathPrefix, site.TargetURL, site.PlaybackTargetURL, site.PlaybackMode, site.StreamHosts, site.UAMode, site.CustomUserAgent, site.CustomClient, site.CustomVersion, site.TrafficQuota, site.SpeedLimit, site.ID,
+	)
+}
+
+func (d *DB) setSiteEnabled(ctx context.Context, site Site) (*Site, error) {
+	return d.writeSiteRecord(ctx, "UPDATE sites SET enabled=?, updated_at=CURRENT_TIMESTAMP WHERE id=? RETURNING "+siteColumns, site.Enabled, site.ID)
+}
+
 func (d *DB) DeleteSite(id int64) error {
-	tx, err := d.DB.Begin()
+	return d.deleteSite(context.Background(), id)
+}
+
+func (d *DB) deleteSite(ctx context.Context, id int64) error {
+	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM traffic_logs WHERE site_id=?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM traffic_logs WHERE site_id=?", id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM sites WHERE id=?", id); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sites WHERE id=?", id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -596,32 +696,45 @@ func (d *DB) AddTraffic(siteID, bytesIn, bytesOut int64) {
 }
 
 func (d *DB) addTraffic(siteID, bytesIn, bytesOut int64) error {
-	hour := time.Now().Truncate(time.Hour).Format("2006-01-02 15:04:05")
-	tx, err := d.DB.Begin()
+	return d.addTrafficContext(context.Background(), siteID, bytesIn, bytesOut)
+}
+
+func (d *DB) addTrafficContext(ctx context.Context, siteID, bytesIn, bytesOut int64) error {
+	hour := trafficHourUTC(time.Now())
+	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := addSiteTraffic(ctx, tx, siteID, bytesIn, bytesOut, hour); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
-	if _, err := tx.Exec(
+func addSiteTraffic(ctx context.Context, tx *sql.Tx, siteID, bytesIn, bytesOut int64, hour string) error {
+	// A stream may finish after a site was deleted. Keep the node's total,
+	// but do not recreate orphaned site history for that stream.
+	result, err := tx.ExecContext(ctx,
+		"UPDATE sites SET traffic_used=traffic_used+?+?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+		bytesIn, bytesOut, siteID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil || affected == 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, recorded_at)
 		 VALUES (?,?,?,?)
 		 ON CONFLICT(site_id, recorded_at) DO UPDATE SET
-		 	bytes_in = traffic_logs.bytes_in + excluded.bytes_in,
-		 	bytes_out = traffic_logs.bytes_out + excluded.bytes_out`,
+			bytes_in = traffic_logs.bytes_in + excluded.bytes_in,
+			bytes_out = traffic_logs.bytes_out + excluded.bytes_out`,
 		siteID, bytesIn, bytesOut, hour,
-	); err != nil {
-		return err
-	}
-
-	if _, err := tx.Exec(
-		"UPDATE sites SET traffic_used=traffic_used+?+?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-		bytesIn, bytesOut, siteID,
-	); err != nil {
-		return err
-	}
-
-	return tx.Commit()
+	)
+	return err
 }
 
 // RelayNode represents a registered relay node.
@@ -698,54 +811,53 @@ func (d *DB) GetRelayNodes() ([]RelayNode, error) {
 	return nodes, nil
 }
 
-// AddRelayTraffic accumulates traffic from a relay node into the relay_nodes table
-// and records per-site increments in traffic_logs.
+// AddRelayTraffic records traffic from legacy Relays without batch metadata.
 func (d *DB) AddRelayTraffic(relayName string, now int64, sites []RelayTrafficSite) error {
-	tx, err := d.DB.Begin()
+	return d.AddRelayTrafficBatch(context.Background(), relayName, now, "", 0, sites)
+}
+
+// AddRelayTrafficBatch applies ordered batches and a persisted high-water mark
+// in a single transaction. The Relay keeps just one unacknowledged batch and
+// advances its sequence only after receiving an acknowledgement.
+func (d *DB) AddRelayTrafficBatch(ctx context.Context, relayName string, timestamp int64, epoch string, sequence int64, sites []RelayTrafficSite) error {
+	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-
+	apply := true
+	if epoch != "" {
+		result, err := tx.ExecContext(ctx, `
+			INSERT INTO relay_traffic_ack (relay_name, epoch, last_sequence)
+			VALUES (?, ?, ?)
+			ON CONFLICT(relay_name, epoch) DO UPDATE SET last_sequence = excluded.last_sequence
+			WHERE relay_traffic_ack.last_sequence < excluded.last_sequence`, relayName, epoch, sequence)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		apply = affected != 0
+	}
 	var totalIn, totalOut int64
-	hour := time.Unix(now, 0).UTC().Truncate(time.Hour).Format("2006-01-02 15:04:05")
-	for _, s := range sites {
-		totalIn += s.BytesIn
-		totalOut += s.BytesOut
-		if _, err := tx.Exec(`
-			INSERT INTO traffic_logs (site_id, bytes_in, bytes_out, recorded_at)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT(site_id, recorded_at) DO UPDATE SET
-				bytes_in  = traffic_logs.bytes_in  + excluded.bytes_in,
-				bytes_out = traffic_logs.bytes_out + excluded.bytes_out`,
-			s.SiteID, s.BytesIn, s.BytesOut, hour,
-		); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(
-			"UPDATE sites SET traffic_used=traffic_used+?+?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-			s.BytesIn, s.BytesOut, s.SiteID,
-		); err != nil {
-			return err
+	if apply {
+		hour := trafficHourUTC(time.Unix(timestamp, 0))
+		for _, s := range sites {
+			totalIn += s.BytesIn
+			totalOut += s.BytesOut
+			if err := addSiteTraffic(ctx, tx, s.SiteID, s.BytesIn, s.BytesOut, hour); err != nil {
+				return err
+			}
 		}
 	}
-
-	if totalIn > 0 || totalOut > 0 {
-		if _, err := tx.Exec(`
-			UPDATE relay_nodes SET
-				traffic_in  = traffic_in  + ?,
-				traffic_out = traffic_out + ?,
-				last_seen   = ?
-			WHERE name = ?`, totalIn, totalOut, now, relayName,
-		); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.Exec("UPDATE relay_nodes SET last_seen=? WHERE name=?", now, relayName); err != nil {
-			return err
-		}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE relay_nodes SET
+			traffic_in = traffic_in + ?, traffic_out = traffic_out + ?, last_seen = MAX(last_seen, ?)
+		WHERE name = ?`, totalIn, totalOut, time.Now().Unix(), relayName); err != nil {
+		return err
 	}
-
 	return tx.Commit()
 }
 
@@ -837,23 +949,25 @@ func accessLogWhere(siteID int64, relayName string, from, to int64) (string, []i
 	return where, args
 }
 
-// appendSearchWhere extends the WHERE clause with prefix filters on client_ip
-// and path. Wildcards in the user input are stripped so LIKE 'prefix%' keeps
-// its prefix-index optimization and matches literal text.
-func appendSearchWhere(where string, args []interface{}, ipPrefix, pathPrefix string) (string, []interface{}) {
+var escapeLike = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// accessLogSearchWhere provides identical filters for listing and for the
+// ISP candidate enumeration. User-supplied LIKE metacharacters are literal.
+func accessLogSearchWhere(siteID int64, relayName string, from, to int64, status int, ipPrefix, pathPrefix string) (string, []any) {
+	where, args := accessLogWhere(siteID, relayName, from, to)
+	if status > 0 {
+		where += " AND l.status = ?"
+		args = append(args, status)
+	}
 	if ipPrefix != "" {
-		where += " AND l.client_ip LIKE ?"
-		args = append(args, stripLikeWildcards(ipPrefix)+"%")
+		where += ` AND l.client_ip LIKE ? ESCAPE '\'`
+		args = append(args, escapeLike.Replace(ipPrefix)+"%")
 	}
 	if pathPrefix != "" {
-		where += " AND l.path LIKE ?"
-		args = append(args, stripLikeWildcards(pathPrefix)+"%")
+		where += ` AND l.path LIKE ? ESCAPE '\'`
+		args = append(args, escapeLike.Replace(pathPrefix)+"%")
 	}
 	return where, args
-}
-
-func stripLikeWildcards(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "%", ""), "_", "")
 }
 
 // QueryAccessLogs returns a page of access logs matching the given filters
@@ -861,24 +975,14 @@ func stripLikeWildcards(s string) string {
 // for "any"), ordered newest first, plus the total count for pagination.
 // ipPrefix/pathPrefix match the start of client_ip/path.
 func (d *DB) QueryAccessLogs(siteID int64, relayName string, from, to int64, status int, ipPrefix, pathPrefix string, page, pageSize int) ([]AccessLogRow, int64, error) {
-	where, args := accessLogWhere(siteID, relayName, from, to)
-	if status > 0 {
-		where += " AND l.status = ?"
-		args = append(args, status)
-	}
-	where, args = appendSearchWhere(where, args, ipPrefix, pathPrefix)
+	where, args := accessLogSearchWhere(siteID, relayName, from, to, status, ipPrefix, pathPrefix)
 	return d.queryAccessLogPage(where, args, page, pageSize)
 }
 
 // QueryAccessLogsByIPs is QueryAccessLogs with an additional client_ip IN (...)
 // filter (used by the ISP two-step search).
 func (d *DB) QueryAccessLogsByIPs(siteID int64, relayName string, from, to int64, status int, ipPrefix, pathPrefix string, ips []string, page, pageSize int) ([]AccessLogRow, int64, error) {
-	where, args := accessLogWhere(siteID, relayName, from, to)
-	if status > 0 {
-		where += " AND l.status = ?"
-		args = append(args, status)
-	}
-	where, args = appendSearchWhere(where, args, ipPrefix, pathPrefix)
+	where, args := accessLogSearchWhere(siteID, relayName, from, to, status, ipPrefix, pathPrefix)
 	if len(ips) > 0 {
 		where += " AND l.client_ip IN (" + strings.TrimSuffix(strings.Repeat("?,", len(ips)), ",") + ")"
 		for _, ip := range ips {
@@ -938,31 +1042,33 @@ func (d *DB) queryAccessLogPage(where string, args []interface{}, page, pageSize
 // stays well under that.
 const maxClientIPsForISP = 900
 
-// DistinctClientIPs returns the distinct client IPs matching the filters,
-// bounded so the ISP two-step filter cannot blow up the IN clause.
-func (d *DB) DistinctClientIPs(siteID int64, relayName string, from, to int64) ([]string, error) {
-	where, args := accessLogWhere(siteID, relayName, from, to)
-	// #nosec G202 -- accessLogWhere emits only fixed SQL fragments; values are bound via args
-	rows, err := d.DB.Query(`
+// DistinctClientIPs returns bounded, deterministically ordered candidates
+// after applying all non-ISP filters, with a separate truncation indicator.
+func (d *DB) DistinctClientIPs(ctx context.Context, siteID int64, relayName string, from, to int64, status int, ipPrefix, pathPrefix string) ([]string, bool, error) {
+	where, args := accessLogSearchWhere(siteID, relayName, from, to, status, ipPrefix, pathPrefix)
+	// #nosec G202 -- accessLogSearchWhere emits only fixed SQL fragments; values are bound via args
+	rows, err := d.DB.QueryContext(ctx, `
 		SELECT DISTINCT l.client_ip FROM access_logs l
 		WHERE `+where+`
+		ORDER BY l.client_ip
 		LIMIT ?`, append(args, maxClientIPsForISP+1)...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var ips []string
 	for rows.Next() {
 		var ip string
 		if err := rows.Scan(&ip); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		ips = append(ips, ip)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return ips, nil
+	truncated := len(ips) > maxClientIPsForISP
+	return ips[:min(len(ips), maxClientIPsForISP)], truncated, nil
 }
 
 // TrendPoint is one hourly bucket of access log aggregation.

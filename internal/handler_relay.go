@@ -3,45 +3,15 @@ package internal
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base32"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
-
-// UpdateRequestStore records one-shot "please update" requests per node name.
-// The flag is consumed by the node's next traffic heartbeat; if the node is
-// offline the request survives until it reports again (or the Master restarts).
-type UpdateRequestStore struct {
-	mu    sync.Mutex
-	names map[string]bool
-}
-
-func (s *UpdateRequestStore) Request(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.names == nil {
-		s.names = make(map[string]bool)
-	}
-	s.names[name] = true
-}
-
-// Take consumes and returns whether an update was requested for the node.
-func (s *UpdateRequestStore) Take(name string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.names == nil {
-		return false
-	}
-	if s.names[name] {
-		delete(s.names, name)
-		return true
-	}
-	return false
-}
 
 // secureCompare does constant-time string comparison to resist timing attacks.
 func secureCompare(a, b string) bool {
@@ -139,22 +109,14 @@ func (a *App) handleRelayGetSites(c *gin.Context) {
 type relayTrafficRequest struct {
 	RelayName string             `json:"relay_name"`
 	Timestamp int64              `json:"timestamp"`
+	Epoch     string             `json:"epoch,omitempty"`
+	Sequence  int64              `json:"sequence,omitempty"`
 	Sites     []RelayTrafficSite `json:"sites"`
 }
 
-// handleRelayNodeUpdate records an update request for a node from the panel.
-// The node picks it up on its next traffic heartbeat.
-// POST /api/relay/nodes/update (panel JWT)
+// POST /api/relay/nodes/update (panel JWT), retained for older panels.
 func (a *App) handleRelayNodeUpdate(c *gin.Context) {
-	var req struct {
-		Name string `json:"name"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Name == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
-		return
-	}
-	a.UpdateRequests.Request(req.Name)
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	rejectOnlineUpdate(c, relayManualUpdate)
 }
 
 // handleRelayTraffic receives per-site traffic increments from a relay node.
@@ -172,7 +134,22 @@ func (a *App) handleRelayTraffic(c *gin.Context) {
 	if req.Timestamp <= 0 {
 		req.Timestamp = time.Now().Unix()
 	}
-	if err := a.DB.AddRelayTraffic(req.RelayName, req.Timestamp, req.Sites); err != nil {
+	if req.Epoch != "" || req.Sequence != 0 {
+		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(req.Epoch)
+		if err != nil || len(req.Epoch) != 26 || len(decoded) != 16 || req.Sequence <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid traffic batch identifier"})
+			return
+		}
+	}
+	var total int64
+	for _, site := range req.Sites {
+		if site.SiteID <= 0 || site.BytesIn < 0 || site.BytesOut < 0 || site.BytesIn > math.MaxInt64-total || site.BytesOut > math.MaxInt64-total-site.BytesIn {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid traffic delta"})
+			return
+		}
+		total += site.BytesIn + site.BytesOut
+	}
+	if err := a.DB.AddRelayTrafficBatch(c.Request.Context(), req.RelayName, req.Timestamp, req.Epoch, req.Sequence, req.Sites); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record traffic"})
 		return
 	}
@@ -186,8 +163,7 @@ func (a *App) handleRelayTraffic(c *gin.Context) {
 			}
 		}
 	}
-	// One-shot self-update signal: consumed by the node on this heartbeat.
-	c.JSON(http.StatusOK, gin.H{"ok": true, "update": a.UpdateRequests.Take(req.RelayName)})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "epoch": req.Epoch, "sequence": req.Sequence})
 }
 
 // relayRegisterRequest is the body of POST /api/relay/nodes/register.
@@ -275,14 +251,7 @@ func (a *App) handleRelayInstallCmd(c *gin.Context) {
 	})
 }
 
-// requestPanelURL derives the panel's public origin from the request, honoring
-// X-Forwarded-Proto when the panel sits behind a TLS-terminating proxy.
+// requestPanelURL returns the origin validated by the management middleware.
 func requestPanelURL(c *gin.Context) string {
-	scheme := "http"
-	if proto := c.GetHeader("X-Forwarded-Proto"); proto == "https" || proto == "http" {
-		scheme = proto
-	} else if c.Request.TLS != nil {
-		scheme = "https"
-	}
-	return scheme + "://" + c.Request.Host
+	return c.GetString(panelOriginKey)
 }

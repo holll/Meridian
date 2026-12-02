@@ -14,7 +14,7 @@ function renderSites() {
     <div class="sites-grid" id="sites-grid"></div>
   `;
 
-  document.getElementById('btn-add-site').onclick = () => showSiteModal();
+  document.getElementById('btn-add-site').onclick = event => showSiteModal(null, event.currentTarget);
   loadSites();
 }
 
@@ -50,8 +50,8 @@ async function loadSites() {
           </div>
           ${playbackRow}
           <div class="site-row">
-            <span class="site-row-label">完整访问路径</span>
-            <span class="mono">${esc((window.ROUTE_PREFIX || '') + s.path_prefix)}</span>
+            <span class="site-row-label">${window.MEDIA_ORIGIN ? '业务访问地址' : '业务访问路径'}</span>
+            <span class="mono">${esc(siteAccessAddress(s.path_prefix))}</span>
           </div>
           <div class="site-row">
             <span class="site-row-label">UA 模式</span>
@@ -89,8 +89,8 @@ async function loadSites() {
         const site = sitesById.get(id);
         if (!site) return;
         if (button.dataset.siteAction === 'toggle') toggleSiteAction(id);
-        if (button.dataset.siteAction === 'edit') showSiteModal(site);
-        if (button.dataset.siteAction === 'delete') deleteSiteAction(id, site.name);
+        if (button.dataset.siteAction === 'edit') showSiteModal(site, button);
+        if (button.dataset.siteAction === 'delete') deleteSiteAction(id, site.name, button);
       });
     });
   } catch (e) {
@@ -172,42 +172,47 @@ function buildCustomUAPayload(mode, customUserAgent, customClient, customVersion
   };
 }
 
-function showSiteModal(site) {
+function siteAccessAddress(pathPrefix) {
+  const path = (window.ROUTE_PREFIX || '') + pathPrefix;
+  return (window.MEDIA_ORIGIN || '') + path.replace(/\/+$/, '') + '/';
+}
+
+function showSiteModal(site, invoker) {
   const isEdit = !!site;
   const title = isEdit ? '编辑站点' : '添加站点';
 
-  document.getElementById('modal-title').textContent = title;
-  document.getElementById('modal-body').innerHTML = `
+  const modal = openModal({title, invoker, initialFocus: '#m-name', body: `
+    <form id="site-form">
     <div class="form-group">
-      <label>站点名称</label>
+      <label for="m-name">站点名称</label>
       <input type="text" class="form-input" id="m-name" value="${isEdit ? esc(site.name) : ''}" placeholder="如：Emby-US-01" maxlength="100" required>
     </div>
     <div class="form-group">
-      <label>主回源地址</label>
+      <label for="m-target">主回源地址</label>
       <input type="text" class="form-input" id="m-target" value="${isEdit ? esc(site.target_url) : ''}" placeholder="如：192.168.1.10:8096 或 https://emby.example.com" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="2048" required>
       <div class="form-help">网页、API 和默认回源都走这里。未写协议时，:443 自动使用 HTTPS，其他端口默认 HTTP。</div>
     </div>
     <div class="form-group">
-      <label>播放回源列表（可选，留空跟随主回源）</label>
+      <div class="form-label">播放回源列表（可选，留空跟随主回源）</div>
       <div id="m-playback-list"></div>
       <button type="button" class="btn-ghost" id="m-add-playback" style="margin-top:6px;font-size:13px">+ 添加播放回源</button>
       <div class="form-help">播放、转码或直链资源的独立上游地址。可添加多个；未写协议时，:443 自动使用 HTTPS。</div>
     </div>
     <div class="form-group" id="playback-mode-group" style="display:none">
-      <label>播放模式</label>
+      <label for="m-playback-mode">播放模式</label>
       <select class="form-select modal-select" id="m-playback-mode">
         <option value="direct" ${(!isEdit || site.playback_mode !== 'redirect') ? 'selected' : ''}>直连分流</option>
         <option value="redirect" ${isEdit && site.playback_mode === 'redirect' ? 'selected' : ''}>重定向跟随</option>
       </select>
-      <div class="form-help">直连分流：播放请求直接发送到首个播放回源（适合完整 Emby 实例）。重定向跟随：所有请求经主回源，自动跟随重定向到任一播放回源（适合多节点 CDN）。</div>
+      <div class="form-help">直连分流：播放请求直接发送到首个播放回源（适合完整 Emby 实例）。重定向跟随：播放请求从主回源开始，仅在允许的回源间有界跟随重定向。</div>
     </div>
     <div class="form-group">
-      <label>站点子路径</label>
+      <label for="m-prefix">站点子路径</label>
       <input type="text" class="form-input" id="m-prefix" value="${isEdit ? esc(site.path_prefix) : ''}" placeholder="如：/emby01" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="256" required>
-      <div class="form-help">只需填写站点标识（以 / 开头），系统会自动加上全局前缀 <code>${esc(window.ROUTE_PREFIX || '(无)')}</code>。<br>完整访问地址：<code>http://&lt;面板&gt;${esc(window.ROUTE_PREFIX || '')}${isEdit ? esc(site.path_prefix) : '/&lt;子路径&gt;'}/</code></div>
+      <div class="form-help">只需填写站点标识（以 / 开头），系统会自动加上全局前缀 <code>${esc(window.ROUTE_PREFIX || '(无)')}</code>。<br>${window.MEDIA_ORIGIN ? '业务访问地址' : '请在业务域名下使用此路径'}：<code>${esc(siteAccessAddress(isEdit ? site.path_prefix : '/<子路径>'))}</code></div>
     </div>
     <div class="form-group">
-      <label>UA 模式</label>
+      <label for="m-ua">UA 模式</label>
       <select class="form-select modal-select" id="m-ua">
         <option value="passthrough" ${(!isEdit || site.ua_mode === 'passthrough') ? 'selected' : ''}>跟随（不改写）</option>
         <option value="infuse" ${isEdit && site.ua_mode === 'infuse' ? 'selected' : ''}>Infuse</option>
@@ -217,29 +222,28 @@ function showSiteModal(site) {
       </select>
     </div>
     <div class="form-group" id="m-custom-ua-group" hidden>
-      <label>自定义身份</label>
-      <input type="text" class="form-input" id="m-custom-ua" placeholder="User-Agent" maxlength="1024" autocapitalize="none" autocorrect="off" spellcheck="false">
-      <input type="text" class="form-input" id="m-custom-client" placeholder="Emby Client" maxlength="128" autocapitalize="none" autocorrect="off" spellcheck="false" style="margin-top:8px">
-      <input type="text" class="form-input" id="m-custom-version" placeholder="Emby Version" maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false" style="margin-top:8px">
+      <div class="form-label">自定义身份</div>
+      <input type="text" class="form-input" id="m-custom-ua" aria-label="User-Agent" placeholder="User-Agent" maxlength="1024" autocapitalize="none" autocorrect="off" spellcheck="false">
+      <input type="text" class="form-input" id="m-custom-client" aria-label="Emby Client" placeholder="Emby Client" maxlength="128" autocapitalize="none" autocorrect="off" spellcheck="false" style="margin-top:8px">
+      <input type="text" class="form-input" id="m-custom-version" aria-label="Emby Version" placeholder="Emby Version" maxlength="64" autocapitalize="none" autocorrect="off" spellcheck="false" style="margin-top:8px">
       <div class="form-help">仅改写 User-Agent、Client 和 Version；Device 与 DeviceId 保持原样。</div>
     </div>
     <div class="form-group">
-      <label>流量额度 (GB, 0=不限)</label>
-      <input type="number" class="form-input" id="m-quota" value="${isEdit ? Math.round((site.traffic_quota || 0) / 1073741824) : 0}" placeholder="0" min="0" inputmode="numeric">
+      <label for="m-quota">流量额度（GiB）</label>
+      <input type="number" class="form-input" id="m-quota" value="${isEdit ? Number(site.traffic_quota || 0) / 1073741824 : 0}" min="0" step="any" inputmode="decimal" aria-describedby="m-quota-help">
+      <div class="form-help" id="m-quota-help">支持小数（例如 0.25 GiB = 256 MiB）；0 表示不限。</div>
     </div>
     <div class="form-group">
-      <label>单连接限速 (Mbps, 0=不限)</label>
+      <label for="m-speed">单连接限速 (Mbps, 0=不限)</label>
       <input type="number" class="form-input" id="m-speed" value="${isEdit ? (site.speed_limit || 0) : 0}" placeholder="0" min="0" max="1000000" step="1" inputmode="numeric">
       <div class="form-help">限制单个 HTTP 请求的响应速度；WebSocket 连接不受此项影响。</div>
     </div>
-  `;
+    </form>`, footer: `
+    <button type="button" class="btn-modal secondary" id="m-cancel">取消</button>
+    <button type="submit" class="btn-modal primary" id="m-submit" form="site-form">${isEdit ? '保存' : '创建'}</button>`});
 
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="m-cancel">取消</button>
-    <button class="btn-modal primary" id="m-submit">${isEdit ? '保存' : '创建'}</button>
-  `;
-
-  document.getElementById('m-cancel').addEventListener('click', closeModal);
+  const submit = document.getElementById('m-submit');
+  document.getElementById('m-cancel').addEventListener('click', modal.close);
 
   const uaSelect = document.getElementById('m-ua');
   const customUAGroup = document.getElementById('m-custom-ua-group');
@@ -280,7 +284,7 @@ function showSiteModal(site) {
   function renderPlaybackInputs() {
     listContainer.innerHTML = existingHosts.map((val, idx) => `
       <div style="display:flex;gap:6px;margin-bottom:6px;align-items:center">
-        <input type="text" class="form-input m-pb-input" value="${esc(val)}" placeholder="${idx === 0 ? '主播放回源地址' : '额外播放回源地址'}" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="2048" style="flex:1">
+        <input type="text" class="form-input m-pb-input" aria-label="播放回源地址 ${idx + 1}" value="${esc(val)}" placeholder="${idx === 0 ? '主播放回源地址' : '额外播放回源地址'}" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="2048" style="flex:1">
         ${existingHosts.length > 1 ? `<button type="button" class="btn-ghost danger m-pb-remove" data-idx="${idx}" style="padding:4px 8px;font-size:13px;flex-shrink:0">删除</button>` : ''}
       </div>
     `).join('');
@@ -310,7 +314,11 @@ function showSiteModal(site) {
   }
   toggleModeGroup();
 
-  document.getElementById('m-submit').onclick = async () => {
+  const quotaInput = document.getElementById('m-quota');
+  quotaInput.addEventListener('input', () => quotaInput.setCustomValidity(''));
+  document.getElementById('site-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!modal.isCurrent() || submit.disabled) return;
     const allHosts = existingHosts.map(h => h.trim()).filter(Boolean);
     const uaMode = uaSelect.value;
     const customUAPayload = buildCustomUAPayload(
@@ -328,19 +336,32 @@ function showSiteModal(site) {
       path_prefix: document.getElementById('m-prefix').value.trim(),
       ua_mode: uaMode,
       ...customUAPayload,
-      traffic_quota: parseInt(document.getElementById('m-quota').value || 0) * 1073741824,
       speed_limit: parseInt(document.getElementById('m-speed').value || 0),
     };
+    if (!quotaInput.reportValidity()) return;
+    // A regular edit must not round-trip the stored int64 through a JS number.
+    if (!isEdit || quotaInput.value !== quotaInput.defaultValue) {
+      const gib = quotaInput.valueAsNumber;
+      const bytes = Math.round(gib * 1073741824);
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || (gib > 0 && bytes === 0)) {
+        quotaInput.setCustomValidity('请输入可用的流量额度；清除额度请输入 0。');
+        quotaInput.reportValidity();
+        return;
+      }
+      data.traffic_quota = bytes;
+    }
 
     if (!data.name || !data.target_url || !data.path_prefix) {
-      Toast.error('请填写所有必填项');
+      modal.setFeedback('请填写所有必填项');
       return;
     }
     if (uaMode === 'custom' && (!data.custom_user_agent || !data.custom_client || !data.custom_version)) {
-      Toast.error('请完整填写自定义 User-Agent、Client 和 Version');
+      modal.setFeedback('请完整填写自定义 User-Agent、Client 和 Version');
       return;
     }
 
+    modal.setFeedback('');
+    submit.disabled = true;
     try {
       if (isEdit) {
         await API.updateSite(site.id, data);
@@ -349,14 +370,14 @@ function showSiteModal(site) {
         await API.createSite(data);
         Toast.success('站点已创建');
       }
-      closeModal();
-      loadSites();
+      modal.close();
+      if (Router.current === 'sites') loadSites();
     } catch (e) {
-      Toast.error(e.message);
+      modal.setFeedback(e.message);
+    } finally {
+      if (modal.isCurrent()) submit.disabled = false;
     }
-  };
-
-  openModal({ closeOnBackdrop: false });
+  });
 }
 
 // Global actions
@@ -370,43 +391,26 @@ window.toggleSiteAction = async function(id) {
   }
 };
 
-window.editSiteAction = async function(id) {
-  try {
-    const sites = await API.listSites();
-    const site = sites.find(s => s.id === id);
-    if (site) showSiteModal(site);
-  } catch (e) {
-    Toast.error(e.message);
-  }
-};
-
-window.deleteSiteAction = function(id, name) {
-  document.getElementById('modal-title').textContent = '确认删除';
-  const modalBody = document.getElementById('modal-body');
-  modalBody.replaceChildren();
-  const message = document.createElement('p');
-  message.style.color = 'var(--white-60)';
-  message.append('确定要删除站点 ');
-  const strong = document.createElement('strong');
-  strong.textContent = String(name);
-  message.append(strong, ' 吗？此操作不可撤销。');
-  modalBody.appendChild(message);
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="delete-cancel">取消</button>
-    <button class="btn-modal primary" id="delete-confirm" style="background:var(--red)">删除</button>
-  `;
-  document.getElementById('delete-cancel').addEventListener('click', closeModal);
-  document.getElementById('delete-confirm').addEventListener('click', () => confirmDelete(id));
-  openModal({ closeOnBackdrop: true });
-};
-
-window.confirmDelete = async function(id) {
-  try {
-    await API.deleteSite(id);
-    Toast.success('站点已删除');
-    closeModal();
-    loadSites();
-  } catch (e) {
-    Toast.error(e.message);
-  }
-};
+function deleteSiteAction(id, name, invoker) {
+  const modal = openModal({title: '确认删除', invoker, initialFocus: '#delete-cancel', closeOnBackdrop: true,
+    body: `<p>确定要删除站点 <strong>${esc(name)}</strong> 吗？此操作不可撤销。</p>`, footer: `
+    <button type="button" class="btn-modal secondary" id="delete-cancel">取消</button>
+    <button type="button" class="btn-modal primary" id="delete-confirm" style="background:var(--red)">删除</button>`});
+  const submit = document.getElementById('delete-confirm');
+  document.getElementById('delete-cancel').addEventListener('click', modal.close);
+  submit.addEventListener('click', async () => {
+    if (!modal.isCurrent() || submit.disabled) return;
+    submit.disabled = true;
+    modal.setFeedback('');
+    try {
+      await API.deleteSite(id);
+      modal.close();
+      Toast.success('站点已删除');
+      if (Router.current === 'sites') loadSites();
+    } catch (e) {
+      modal.setFeedback(e.message);
+    } finally {
+      if (modal.isCurrent()) submit.disabled = false;
+    }
+  });
+}

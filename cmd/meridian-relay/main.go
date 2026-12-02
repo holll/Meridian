@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -15,20 +16,21 @@ import (
 	"time"
 
 	"meridian/internal"
+	"meridian/internal/listenerlimit"
 	"meridian/internal/relay"
 )
 
 var appVersion = "v1.6.0"
 
-// healthzStaleAfter is how long without a successful sync/heartbeat before
-// /healthz reports degraded (the node still proxies but is out of touch
-// with Master: config no longer refreshes, traffic cannot be reported).
-const healthzStaleAfter = 5 * time.Minute
-
 func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
 		fmt.Println(appVersion)
 		return
+	}
+
+	maxConnections, err := listenerlimit.Parse(os.Getenv("MAX_CONNECTIONS"))
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	masterURL := strings.TrimSpace(os.Getenv("MASTER_URL"))
@@ -46,11 +48,13 @@ func main() {
 	isp := strings.TrimSpace(os.Getenv("RELAY_ISP"))
 	accessLogReport := os.Getenv("ACCESS_LOG_REPORT") != "0" // default on
 
-	port := 9090
+	port := 9091
 	if v := os.Getenv("PORT"); v != "" {
-		if p, err := strconv.Atoi(v); err == nil {
-			port = p
+		p, err := strconv.Atoi(v)
+		if err != nil || p < 1 || p > 65535 {
+			log.Fatalf("PORT must be an integer between 1 and 65535, got %q", v)
 		}
+		port = p
 	}
 
 	bindAddr := strings.TrimSpace(os.Getenv("PANEL_BIND_ADDR"))
@@ -92,51 +96,35 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go syncer.Run(ctx)
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		syncer.Run(ctx)
+	}()
 
 	// Minimal HTTP server: just proxy routing, no panel, no auth.
-	// routePrefix is read from the syncer on every request so it updates
-	// automatically after background syncs.
+	// The ProxyManager publishes global prefix and site routes together.
 	mux := http.NewServeMux()
 	// Health check on the same port (does not enter proxy access logs).
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		last := syncer.LastSyncOK()
-		status := "ok"
-		code := http.StatusOK
-		if last.IsZero() || time.Since(last) > healthzStaleAfter {
-			status = "degraded"
-			code = http.StatusServiceUnavailable
-		}
+		health := syncer.Health(time.Now())
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		fmt.Fprintf(w, `{"status":%q,"last_sync":%d}`, status, last.Unix())
+		w.Header().Set("Cache-Control", "no-store")
+		if !health.Ready {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(health)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		rp := syncer.RoutePrefix()
-		path := r.URL.Path
-		if rp != "" && (path == rp || strings.HasPrefix(path, rp+"/")) {
-			r2 := r.Clone(r.Context())
-			r2.URL.Path = strings.TrimPrefix(path, rp)
-			if r2.URL.Path == "" {
-				r2.URL.Path = "/"
-			}
-			if r.URL.RawPath != "" {
-				r2.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, rp)
-				if r2.URL.RawPath == "" {
-					r2.URL.RawPath = "/"
-				}
-			}
-			if pm.TryServe(w, r2) {
-				return
-			}
-		} else if rp == "" {
-			if pm.TryServe(w, r) {
-				return
-			}
+		if !pm.TryServeRelay(w, r) {
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	})
 
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("relay server failed: %v", err)
+	}
 	srv := &http.Server{
 		Addr:           addr,
 		Handler:        mux,
@@ -154,6 +142,9 @@ func main() {
 	}
 	log.Printf("  Master:       %s", masterURL)
 	log.Printf("  Listening on: http://%s", addr)
+	if maxConnections > 0 {
+		log.Printf("  TCP connection limit: %d", maxConnections)
+	}
 	log.Printf("  Route prefix: %s (from master)", routePrefix)
 	log.Println("============================================================")
 
@@ -161,7 +152,7 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(listenerlimit.Wrap(listener, maxConnections)); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("relay server failed: %v", err)
 		}
 	}()
@@ -175,14 +166,23 @@ func main() {
 		os.Exit(1)
 	}()
 
-	cancel() // triggers syncer.flushTraffic() via ctx.Done()
-
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
+	if err := pm.ShutdownHTTP(shutdownCtx, srv); err != nil {
+		log.Printf("relay HTTP server shutdown: %v", err)
+	}
+	shutdownCancel()
+	cancel()
+	<-syncDone
 
-	pm.GracefulShutdown(shutdownCtx)
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("relay HTTP server shutdown error: %v", err)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := pm.WaitForDrain(drainCtx); err != nil {
+		log.Printf("relay proxy drain: %v", err)
+	}
+	drainCancel()
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer finalCancel()
+	if err := syncer.Flush(finalCtx); err != nil {
+		log.Printf("relay shutdown flush: %v", err)
 	}
 
 	log.Println("Meridian Relay stopped cleanly")

@@ -8,6 +8,7 @@ Type=simple
 User=meridian
 Group=meridian
 UMask=0077
+Environment="GEOLITE_DB_DIR=/opt/meridian/geolite"
 EnvironmentFile=/opt/meridian/.env
 ExecStart=/usr/local/bin/meridian
 WorkingDirectory=/opt/meridian

@@ -1,47 +1,56 @@
 const Router = {
-  routes: {},
+  routes: new Map(),
   current: null,
+  view: null,
   initialized: false,
 
   register(path, handler) {
-    this.routes[path] = handler;
+    this.routes.set(path, handler);
   },
 
   navigate(path) {
     location.hash = path;
   },
 
-  resolve() {
-    const hash = location.hash.slice(1) || 'dashboard';
+  deactivate() {
+    const view = this.view;
     const previous = this.current;
+    this.view = null;
+    this.current = null;
+    view?.cleanup?.();
+    if (previous === 'dashboard') stopDashSSE();
+  },
 
-    if (previous === 'dashboard' && hash !== 'dashboard' && typeof stopDashSSE === 'function') {
-      stopDashSSE();
+  resolve({focus = false} = {}) {
+    const hash = location.hash.slice(1) || 'dashboard';
+    const route = this.routes.has(hash) ? hash : 'dashboard';
+    if (route === this.current) return;
+    this.deactivate();
+    this.current = route;
+    const view = {isCurrent: () => this.view === view, cleanup: null};
+    this.view = view;
+
+    document.querySelectorAll('.topnav-link[data-page], .mobile-tab[data-page], .sidebar-link[data-page]').forEach(link => {
+      const active = link.dataset.page === route;
+      link.classList.toggle('active', active);
+      if (active) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    });
+
+    document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === 'page-' + route));
+    view.cleanup = this.routes.get(route)(view);
+    if (focus) {
+      const heading = document.querySelector('.page.active h1');
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.focus();
+      }
     }
-
-    this.current = hash;
-
-    document.querySelectorAll('.topnav-link').forEach(link => {
-      link.classList.toggle('active', link.dataset.page === hash);
-    });
-    document.querySelectorAll('.mobile-tab').forEach(tab => {
-      tab.classList.toggle('active', tab.dataset.page === hash);
-    });
-    document.querySelectorAll('.sidebar-link').forEach(link => {
-      link.classList.toggle('active', link.dataset.page === hash);
-    });
-
-    document.querySelectorAll('.page').forEach(page => page.classList.remove('active'));
-    const target = document.getElementById('page-' + hash);
-    if (target) target.classList.add('active');
-
-    const handler = this.routes[hash];
-    if (handler) handler();
   },
 
   init() {
     if (this.initialized) return;
-    window.addEventListener('hashchange', () => this.resolve());
+    window.addEventListener('hashchange', () => { if (this.view) this.resolve({focus: true}); });
     this.initialized = true;
   }
 };

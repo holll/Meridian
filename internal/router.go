@@ -1,10 +1,11 @@
 package internal
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
+	"os"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -13,24 +14,38 @@ import (
 // SetupRouter creates the Gin engine with all routes and middleware.
 // If accessLog is non-nil, HTTP requests are logged to it.
 func SetupRouter(app *App, pm *ProxyManager, staticFS fs.FS, accessLog io.Writer) *gin.Engine {
+	policy, err := newPanelOriginPolicy(os.Getenv("PANEL_HOST"), os.Getenv("MEDIA_ORIGIN"))
+	if err != nil {
+		// The entrypoints report invalid configuration at startup. If a caller
+		// skips that check, still fail closed for all management routes.
+		return setupRouter(app, pm, staticFS, accessLog, nil)
+	}
+	return setupRouter(app, pm, staticFS, accessLog, &policy)
+}
+
+func setupRouter(app *App, pm *ProxyManager, staticFS fs.FS, accessLog io.Writer, policy *panelOriginPolicy) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Recovery())
 	if accessLog != nil {
 		r.Use(RequestLogger(accessLog))
 	}
-	r.Use(securityHeaders(), corsMiddleware())
+	r.Use(securityHeaders())
+	if policy != nil {
+		r.Use(policy.middleware(app))
+	}
 
-	// Public auth routes
-	r.POST("/api/auth/setup", app.handleSetup)
-	r.POST("/api/auth/login", app.handleLogin)
-	r.GET("/api/auth/check", app.handleAuthCheck)
+	// Public account routes are public only on the management host.
+	account := r.Group("/api/auth", panelOnly)
+	account.POST("/setup", app.handleSetup)
+	account.POST("/login", app.handleLogin)
+	account.GET("/check", app.handleAuthCheck)
 
-	// Protected routes
-	auth := r.Group("/api")
-	auth.Use(app.authMiddleware())
+	// Protected management routes.
+	auth := r.Group("/api", panelOnly, app.authMiddleware())
 	{
 		auth.GET("/dashboard", app.handleDashboard)
+		auth.GET("/dashboard/trends", app.handleTrafficTrend)
 
 		// Sites CRUD
 		auth.GET("/sites", app.listSites)
@@ -74,14 +89,33 @@ func SetupRouter(app *App, pm *ProxyManager, staticFS fs.FS, accessLog io.Writer
 		relay.POST("/access_logs", app.handleRelayAccessLogs)
 	}
 
-	// Catch-all: proxy routes → embedded SPA
-	static := StaticHandler(staticFS)
+	// A request can enter the panel or the media proxy, never both.
+	var static http.Handler
+	if staticFS != nil {
+		static = StaticHandler(staticFS)
+	}
 	r.NoRoute(func(c *gin.Context) {
-		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+		path := c.Request.URL.Path
+		if path == "/api" || strings.HasPrefix(path, "/api/") {
 			c.JSON(http.StatusNotFound, gin.H{"error": "API route not found"})
 			return
 		}
-		// Try proxy routing with global route prefix stripping
+		if c.GetString(panelOriginKey) != "" {
+			// The panel uses hash routing; other root paths are actual assets.
+			if static != nil {
+				if path == "/" {
+					static.ServeHTTP(c.Writer, c.Request)
+					return
+				}
+				if info, err := fs.Stat(staticFS, strings.TrimPrefix(path, "/")); err == nil && !info.IsDir() {
+					static.ServeHTTP(c.Writer, c.Request)
+					return
+				}
+			}
+			c.Status(http.StatusNotFound)
+			return
+		}
+		// Try proxy routing with global route prefix stripping.
 		if pm != nil {
 			served := false
 			if app.RoutePrefix != "" {
@@ -107,9 +141,7 @@ func SetupRouter(app *App, pm *ProxyManager, staticFS fs.FS, accessLog io.Writer
 				return
 			}
 		}
-		if staticFS != nil {
-			static.ServeHTTP(c.Writer, c.Request)
-		}
+		c.Status(http.StatusNotFound)
 	})
 
 	return r
@@ -123,11 +155,16 @@ func (a *App) authMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 			return
 		}
-		_, _, err := ValidateToken(strings.TrimPrefix(auth, "Bearer "))
-		if err != nil {
+		identity, err := a.DB.authenticatePanel(c.Request.Context(), strings.TrimPrefix(auth, "Bearer "))
+		if errors.Is(err, errInvalidCredentials) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "token expired or invalid"})
 			return
 		}
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "authentication unavailable"})
+			return
+		}
+		c.Set(panelIdentityKey, identity)
 		c.Next()
 	}
 }
@@ -140,28 +177,6 @@ func securityHeaders() gin.HandlerFunc {
 		c.Header("Referrer-Policy", "no-referrer")
 		c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		c.Header("Cross-Origin-Opener-Policy", "same-origin")
-		c.Next()
-	}
-}
-
-func corsMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		origin := c.GetHeader("Origin")
-		if origin != "" {
-			parsed, err := url.Parse(origin)
-			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !strings.EqualFold(parsed.Host, c.Request.Host) {
-				c.AbortWithStatus(http.StatusForbidden)
-				return
-			}
-			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Vary", "Origin")
-		}
-		c.Header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type,Authorization")
-		if c.Request.Method == http.MethodOptions {
-			c.AbortWithStatus(http.StatusNoContent)
-			return
-		}
 		c.Next()
 	}
 }

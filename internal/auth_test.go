@@ -1,34 +1,36 @@
 package internal
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestGenerateTokenPreservesSpecialCharacters(t *testing.T) {
-	JWTSecret = []byte("test-secret")
-
-	token, err := GenerateToken(7, `bad"name\user`)
+	token, err := generatePanelToken(7, `bad"name\user`, "test-hash")
 	if err != nil {
 		t.Fatalf("generateToken error: %v", err)
 	}
 
-	userID, username, err := ValidateToken(token)
+	claims, err := validatePanelToken(token)
 	if err != nil {
 		t.Fatalf("validateToken error: %v", err)
 	}
 
-	if userID != 7 {
-		t.Fatalf("userID = %d, want 7", userID)
+	if claims.Sub != 7 {
+		t.Fatalf("userID = %d, want 7", claims.Sub)
 	}
-	if username != `bad"name\user` {
-		t.Fatalf("username = %q", username)
+	if claims.Name != `bad"name\user` {
+		t.Fatalf("username = %q", claims.Name)
 	}
 }
 
@@ -219,12 +221,12 @@ func TestJWTSecretRotationInvalidatesExistingToken(t *testing.T) {
 	})
 
 	JWTSecret = []byte("old-test-signing-secret-000000000000")
-	token, err := GenerateToken(1, "admin")
+	token, err := generatePanelToken(1, "admin", "test-hash")
 	if err != nil {
 		t.Fatalf("generateToken: %v", err)
 	}
 	JWTSecret = []byte("new-test-signing-secret-000000000000")
-	if _, _, err := ValidateToken(token); err == nil {
+	if _, err := validatePanelToken(token); err == nil {
 		t.Fatal("token signed before JWT secret rotation remained valid")
 	}
 }
@@ -273,17 +275,15 @@ func TestCORSAllowsSameOriginAndRejectsCrossOrigin(t *testing.T) {
 	router := setupTestRouter(app)
 
 	sameReq := httptest.NewRequest(http.MethodGet, "/api/auth/check", nil)
-	sameReq.Host = "panel.example"
-	sameReq.Header.Set("Origin", "http://panel.example")
+	sameReq.Header.Set("Origin", "http://example.com")
 	same := httptest.NewRecorder()
 	router.ServeHTTP(same, sameReq)
-	if same.Code != http.StatusOK || same.Header().Get("Access-Control-Allow-Origin") != "http://panel.example" {
+	if same.Code != http.StatusOK || same.Header().Get("Access-Control-Allow-Origin") != "http://example.com" {
 		t.Fatalf("same-origin request status=%d allow-origin=%q", same.Code, same.Header().Get("Access-Control-Allow-Origin"))
 	}
 
 	crossReq := httptest.NewRequest(http.MethodGet, "/api/auth/check", nil)
-	crossReq.Host = "panel.example"
-	crossReq.Header.Set("Origin", "https://evil.example")
+	crossReq.Header.Set("Origin", "https://media.example")
 	cross := httptest.NewRecorder()
 	router.ServeHTTP(cross, crossReq)
 	if cross.Code != http.StatusForbidden {
@@ -324,7 +324,7 @@ func TestHandleAuthCheckExposesConfiguredSingleAdminMode(t *testing.T) {
 func TestCleanDatabaseInitializationAPIFlow(t *testing.T) {
 	app := newTestApp(t)
 	app.SetupToken = "clean-database-setup-token"
-	router := SetupRouter(app, app.PM, nil, nil)
+	router := setupTestRouter(app)
 
 	check := httptest.NewRecorder()
 	router.ServeHTTP(check, httptest.NewRequest(http.MethodGet, "/api/auth/check", nil))
@@ -413,5 +413,130 @@ func TestHandleChangePassword(t *testing.T) {
 	}
 	if code := login("brand-new-password"); code != http.StatusOK {
 		t.Fatalf("new password login status = %d, want 200", code)
+	}
+}
+
+func TestPasswordChangeRevokesCustomAdminSessionsAcrossRestart(t *testing.T) {
+	t.Setenv("PANEL_HOST", "panel.example")
+	t.Setenv("MEDIA_ORIGIN", "")
+	previousSecret := JWTSecret
+	JWTSecret = []byte("fixed-test-secret-for-restart-00000000")
+	t.Cleanup(func() { JWTSecret = previousSecret })
+
+	dbPath := filepath.Join(t.TempDir(), "restart.db")
+	open := func() *DB {
+		t.Helper()
+		db, err := OpenDB(dbPath)
+		if err != nil {
+			t.Fatalf("open database: %v", err)
+		}
+		t.Cleanup(func() { _ = db.DB.Close() })
+		return db
+	}
+	db := open()
+	app := &App{DB: db, SetupToken: "fixture-setup"}
+	router := SetupRouter(app, nil, nil, nil)
+	request := func(method, path, body, token string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://panel.example"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			authRequest(req, token)
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s %s status=%d want=%d body=%s", method, path, w.Code, want, w.Body.String())
+		}
+		return w
+	}
+	const oldLogin = `{"username":"reviewer","password":"old-password"}`
+	const newLogin = `{"username":"reviewer","password":"new-password"}`
+	setup := request(http.MethodPost, "/api/auth/setup", `{"username":"reviewer","password":"old-password","setup_token":"fixture-setup"}`, "", http.StatusOK)
+	first := mustStringValue(t, decodeBody(t, setup), "token")
+	login := request(http.MethodPost, "/api/auth/login", oldLogin, "", http.StatusOK)
+	second := mustStringValue(t, decodeBody(t, login), "token")
+	request(http.MethodGet, "/api/sites", "", first, http.StatusOK)
+	request(http.MethodGet, "/api/sites", "", second, http.StatusOK)
+	staleIdentity, err := db.authenticatePanel(t.Context(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodPost, "/api/auth/change-password", `{"old_password":"old-password","new_password":"new-password"}`, first, http.StatusOK)
+	if err := db.changePanelPassword(t.Context(), staleIdentity, "old-password", "stale-write"); !errors.Is(err, errInvalidCredentials) {
+		t.Fatalf("stale identity password change = %v, want invalid credentials", err)
+	}
+	request(http.MethodGet, "/api/sites", "", first, http.StatusUnauthorized)
+	request(http.MethodGet, "/api/sites", "", second, http.StatusUnauthorized)
+
+	if err := db.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	router = SetupRouter(&App{DB: db}, nil, nil, nil)
+	request(http.MethodGet, "/api/sites", "", first, http.StatusUnauthorized)
+	request(http.MethodGet, "/api/sites", "", second, http.StatusUnauthorized)
+	request(http.MethodPost, "/api/auth/login", oldLogin, "", http.StatusUnauthorized)
+	login = request(http.MethodPost, "/api/auth/login", newLogin, "", http.StatusOK)
+	third := mustStringValue(t, decodeBody(t, login), "token")
+	request(http.MethodGet, "/api/sites", "", third, http.StatusOK)
+	// The existing CLI reset uses this method; it must also revoke the old token.
+	if err := db.ResetAdminPassword("offline-reset-password"); err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodGet, "/api/sites", "", third, http.StatusUnauthorized)
+}
+
+func TestPanelSSEClosesOnCredentialRevocationOrExpiration(t *testing.T) {
+	for _, reason := range []string{"password reset", "token expiration"} {
+		t.Run(reason, func(t *testing.T) {
+			app := newTestApp(t)
+			token := createTestAdmin(t, app)
+			if reason == "token expiration" {
+				session, err := app.DB.authenticatePanel(t.Context(), token)
+				if err != nil {
+					t.Fatal(err)
+				}
+				token, err = signPanelToken(panelTokenClaims{
+					Sub:        session.id,
+					Name:       "admin",
+					Exp:        time.Now().Add(3 * time.Second).Unix(),
+					Credential: credentialTag(session.id, session.passwordHash),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := httptest.NewServer(setupTestRouter(app))
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 8 * time.Second
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/events", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "example.com"
+			resp, err := client.Do(authRequest(req, token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+				t.Fatalf("SSE status=%d content-type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+			}
+			reader := bufio.NewReader(resp.Body)
+			first, err := reader.ReadString('\n')
+			if err != nil || !strings.HasPrefix(first, "data: ") || !strings.Contains(first, `"total_sites":0`) {
+				t.Fatalf("valid empty-dashboard event: %q, %v", first, err)
+			}
+			if reason == "password reset" {
+				if err := app.DB.ResetAdminPassword("offline-reset-password"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := io.Copy(io.Discard, reader); err != nil {
+				t.Fatalf("SSE must close voluntarily before the client timeout: %v", err)
+			}
+		})
 	}
 }

@@ -7,7 +7,10 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,7 +20,6 @@ import (
 	"time"
 
 	"meridian/internal"
-	"meridian/internal/selfupdate"
 )
 
 const (
@@ -26,6 +28,8 @@ const (
 	accessLogInterval     = 30 * time.Second
 	maxAccessLogsPerBatch = 500
 	httpTimeout           = 15 * time.Second
+	configStaleAfter      = 5 * time.Minute
+	maxConfigResponse     = 8 << 20
 )
 
 // Config holds the static configuration for a Syncer.
@@ -40,33 +44,38 @@ type Config struct {
 
 // Syncer manages config synchronisation and traffic reporting for one relay node.
 type Syncer struct {
-	cfg         Config
-	pm          *internal.ProxyManager
-	httpClient  *http.Client
-	updater     *selfupdate.Updater
-	mu          sync.RWMutex
-	routePrefix string    // learned from Master on first Sync()
-	lastSyncOK  time.Time // last successful sync/heartbeat; zero = never
+	cfg             Config
+	pm              *internal.ProxyManager
+	httpClient      *http.Client
+	mu              sync.RWMutex
+	lastHeartbeatOK time.Time
+	lastConfigOK    time.Time // only advanced after publishing a configuration
+	configError     string    // safe diagnostic code or HTTP status, never an upstream body/URL
+
+	trafficMu sync.Mutex
+	epoch     string
+	sequence  int64
+	pending   *trafficReport
 }
 
 // NewSyncer constructs a Syncer backed by the given ProxyManager.
 func NewSyncer(cfg Config, pm *internal.ProxyManager) *Syncer {
+	var nonce [16]byte
+	rand.Read(nonce[:])
 	return &Syncer{
-		cfg: cfg,
-		pm:  pm,
+		epoch: base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(nonce[:]),
+		cfg:   cfg,
+		pm:    pm,
 		httpClient: &http.Client{
 			Timeout: httpTimeout,
 		},
-		updater: selfupdate.New("meridian-relay-"),
 	}
 }
 
 // RoutePrefix returns the global route prefix received from Master.
 // Empty string until the first successful Sync().
 func (s *Syncer) RoutePrefix() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.routePrefix
+	return s.pm.RelayRoutePrefix()
 }
 
 // LastSyncOK returns the time of the last successful sync or traffic
@@ -74,50 +83,113 @@ func (s *Syncer) RoutePrefix() string {
 func (s *Syncer) LastSyncOK() time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.lastSyncOK
+	return lastControlPlaneSuccess(s.lastConfigOK, s.lastHeartbeatOK)
 }
 
-// Run starts the sync/traffic-report loops and blocks until ctx is cancelled.
-// Call Sync() once before Run() to perform the initial synchronous fetch.
-// On exit it performs a final traffic and access log flush.
-func (s *Syncer) Run(ctx context.Context) {
-	// Register node immediately so it appears in the panel right away.
-	s.register()
+func lastControlPlaneSuccess(config, heartbeat time.Time) time.Time {
+	if heartbeat.After(config) {
+		return heartbeat
+	}
+	return config
+}
 
+// LastConfigOK records only fully applied snapshots, not heartbeats.
+func (s *Syncer) LastConfigOK() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastConfigOK
+}
+
+// Health is the public Relay readiness response. Unix zero denotes no
+// successful event; a heartbeat cannot make an unsynced node ready.
+type Health struct {
+	Ready         bool   `json:"ready"`
+	Status        string `json:"status"`
+	LastSync      int64  `json:"last_sync"`
+	LastConfig    int64  `json:"last_config"`
+	LastHeartbeat int64  `json:"last_heartbeat"`
+	ConfigError   string `json:"config_error,omitempty"`
+}
+
+func (s *Syncer) Health(now time.Time) Health {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := Health{ConfigError: s.configError, Status: "sync_pending"}
+	if !s.lastHeartbeatOK.IsZero() {
+		result.LastHeartbeat = s.lastHeartbeatOK.Unix()
+	}
+	if last := lastControlPlaneSuccess(s.lastConfigOK, s.lastHeartbeatOK); !last.IsZero() {
+		result.LastSync = last.Unix()
+	}
+	if s.lastConfigOK.IsZero() {
+		if s.configError != "" {
+			result.Status = "sync_failed"
+		}
+		return result
+	}
+	result.LastConfig = s.lastConfigOK.Unix()
+	if now.Sub(s.lastConfigOK) > configStaleAfter {
+		result.Status = "config_stale"
+		return result
+	}
+	result.Ready, result.Status = true, "ok"
+	return result
+}
+
+func (s *Syncer) configFailed(reason string, err error) {
+	s.mu.Lock()
+	s.configError = reason
+	s.mu.Unlock()
+	if err != nil {
+		log.Printf("[relay] config sync: %s: %v", reason, err)
+	} else {
+		log.Printf("[relay] config sync: %s", reason)
+	}
+}
+
+// Run starts the control-plane loop. The caller must stop and join it before
+// calling Flush, after in-flight data-plane requests have drained.
+func (s *Syncer) Run(ctx context.Context) {
+	s.register(ctx)
 	syncTicker := time.NewTicker(syncInterval)
 	trafficTicker := time.NewTicker(trafficInterval)
 	defer syncTicker.Stop()
 	defer trafficTicker.Stop()
-	var accessLogTicker *time.Ticker
+	var accessLogTick <-chan time.Time
 	if s.cfg.AccessLogEnabled {
-		accessLogTicker = time.NewTicker(accessLogInterval)
-		defer accessLogTicker.Stop()
+		ticker := time.NewTicker(accessLogInterval)
+		defer ticker.Stop()
+		accessLogTick = ticker.C
 	}
-
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-syncTicker.C:
-			s.Sync()
+			s.sync(ctx)
 		case <-trafficTicker.C:
-			s.reportTraffic()
-		case <-accessLogTicker.C:
-			s.reportAccessLogs()
+			if err := s.reportTrafficContext(ctx, true); err != nil {
+				log.Printf("[relay] heartbeat/traffic report failed: %v", err)
+			}
+		case <-accessLogTick:
+			if err := s.reportAccessLogsContext(ctx); err != nil {
+				log.Printf("[relay] access log report failed: %v", err)
+			}
 		case <-ctx.Done():
-			s.flushTraffic()
-			s.flushAccessLogs()
 			return
 		}
 	}
 }
 
 // register sends a POST /api/relay/nodes/register so the Master knows this node.
-func (s *Syncer) register() {
+func (s *Syncer) register(ctx context.Context) {
 	body := map[string]string{
 		"name":    s.cfg.RelayName,
 		"isp":     s.cfg.ISP,
 		"version": s.cfg.Version,
 	}
-	if err := s.post("/api/relay/nodes/register", body); err != nil {
+	if err := s.post(ctx, "/api/relay/nodes/register", body); err != nil {
 		log.Printf("[relay] register failed: %v", err)
 	} else {
 		log.Printf("[relay] registered as %q (isp: %s)", s.cfg.RelayName, s.cfg.ISP)
@@ -150,32 +222,35 @@ type relaySitePayload struct {
 // Sync fetches the current site list from Master and applies it.
 // Also updates the locally cached route_prefix.
 func (s *Syncer) Sync() {
-	resp, err := s.get("/api/relay/sites")
+	s.sync(context.Background())
+}
+
+func (s *Syncer) sync(ctx context.Context) {
+	resp, err := s.get(ctx, "/api/relay/sites")
 	if err != nil {
-		log.Printf("[relay] sync failed: %v", err)
+		s.configFailed("master_unreachable", err)
 		return
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		log.Printf("[relay] read sites response: %v", err)
+	if resp.StatusCode != http.StatusOK {
+		s.configFailed(fmt.Sprintf("master_http_%d", resp.StatusCode), nil)
 		return
 	}
-	if resp.StatusCode != http.StatusOK {
-		log.Printf("[relay] GET /api/relay/sites → %d", resp.StatusCode)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxConfigResponse+1))
+	if err != nil {
+		s.configFailed("config_read_failed", err)
+		return
+	}
+	if len(data) > maxConfigResponse {
+		s.configFailed("config_too_large", nil)
 		return
 	}
 
 	var payload sitesResponse
-	if err := json.Unmarshal(data, &payload); err != nil {
-		log.Printf("[relay] parse sites response: %v", err)
+	if err := json.Unmarshal(data, &payload); err != nil || payload.Sites == nil {
+		s.configFailed("invalid_config_response", err)
 		return
 	}
-
-	// Cache the global route prefix from Master.
-	s.mu.Lock()
-	s.routePrefix = payload.RoutePrefix
-	s.mu.Unlock()
 
 	sites := make([]internal.Site, 0, len(payload.Sites))
 	for _, p := range payload.Sites {
@@ -201,88 +276,91 @@ func (s *Syncer) Sync() {
 		})
 	}
 
-	s.pm.ApplyConfig(sites)
+	if err := s.pm.ApplyRelayConfig(payload.RoutePrefix, sites); err != nil {
+		s.configFailed("config_rejected", err)
+		return
+	}
 	s.mu.Lock()
-	s.lastSyncOK = time.Now()
+	s.lastConfigOK = time.Now()
+	s.configError = ""
 	s.mu.Unlock()
 	log.Printf("[relay] synced %d sites, route_prefix=%q", len(sites), payload.RoutePrefix)
 }
 
-// reportTraffic drains counters and POSTs them to Master.
-// Always sends a request even when there is no traffic so that Master can
-// update last_seen — this doubles as the heartbeat. The response may carry a
-// one-shot self-update signal.
-func (s *Syncer) reportTraffic() {
-	deltas := s.pm.DrainTraffic()
-	type siteEntry struct {
-		ID       int64 `json:"id"`
-		BytesIn  int64 `json:"bytes_in"`
-		BytesOut int64 `json:"bytes_out"`
-	}
-	sites := make([]siteEntry, 0, len(deltas))
-	for _, d := range deltas {
-		sites = append(sites, siteEntry{ID: d.SiteID, BytesIn: d.BytesIn, BytesOut: d.BytesOut})
-	}
-	body := map[string]interface{}{
-		"relay_name": s.cfg.RelayName,
-		"timestamp":  time.Now().Unix(),
-		"sites":      sites,
-	}
-	data, err := s.postBytes("/api/relay/traffic", body)
-	if err != nil {
-		log.Printf("[relay] heartbeat/traffic report failed: %v", err)
-		return
-	}
-	var resp struct {
-		Update bool `json:"update"`
-	}
-	if err := json.Unmarshal(data, &resp); err == nil && resp.Update {
-		log.Printf("[relay] update requested by master; starting self-update")
-		s.updater.UpdateAsync()
-	}
-	s.mu.Lock()
-	s.lastSyncOK = time.Now()
-	s.mu.Unlock()
+type trafficReport struct {
+	RelayName string                      `json:"relay_name"`
+	Timestamp int64                       `json:"timestamp"`
+	Epoch     string                      `json:"epoch"`
+	Sequence  int64                       `json:"sequence"`
+	Sites     []internal.SiteTrafficDelta `json:"sites"`
 }
 
-// flushTraffic is a best-effort final traffic report on graceful shutdown.
-func (s *Syncer) flushTraffic() {
-	log.Println("[relay] flushing traffic before exit...")
-	s.reportTraffic()
+// reportTrafficContext keeps one immutable in-flight batch. Subsequent traffic
+// remains in the site's atomic counters, so repeated failures cannot grow a
+// queue of batch objects or clear quota usage.
+func (s *Syncer) reportTrafficContext(ctx context.Context, heartbeat bool) error {
+	s.trafficMu.Lock()
+	defer s.trafficMu.Unlock()
+	for {
+		if s.pending == nil {
+			sites := s.pm.DrainTraffic()
+			if len(sites) == 0 && !heartbeat {
+				return nil
+			}
+			s.sequence++
+			s.pending = &trafficReport{s.cfg.RelayName, time.Now().Unix(), s.epoch, s.sequence, sites}
+		}
+		data, err := s.postBytes(ctx, "/api/relay/traffic", s.pending)
+		if err != nil {
+			return err
+		}
+		var ack struct {
+			OK       bool   `json:"ok"`
+			Epoch    string `json:"epoch"`
+			Sequence int64  `json:"sequence"`
+		}
+		// The old Master returned only ok/update. It can still accept traffic,
+		// but only the new Master can deduplicate ambiguous legacy attempts.
+		if err := json.Unmarshal(data, &ack); err != nil || !ack.OK ||
+			((ack.Epoch != "" || ack.Sequence != 0) && (ack.Epoch != s.pending.Epoch || ack.Sequence != s.pending.Sequence)) {
+			return fmt.Errorf("invalid traffic acknowledgement")
+		}
+		s.pending = nil
+		s.mu.Lock()
+		s.lastHeartbeatOK = time.Now()
+		s.mu.Unlock()
+		if heartbeat {
+			return nil
+		}
+		// Final flush: retry an old batch first, then send all remaining
+		// deltas. The caller has already waited for the proxy to drain.
+	}
 }
 
-// reportAccessLogs drains pending access log entries and POSTs them to Master
-// in batches. On failure the batch is dropped — the bounded buffer and short
-// interval mean the next tick picks up where we left off.
-func (s *Syncer) reportAccessLogs() {
+// Flush synchronously reports final traffic and access logs after the proxy
+// has drained and Run has returned. Traffic retains its pending batch on error.
+func (s *Syncer) Flush(ctx context.Context) error {
+	return errors.Join(s.reportTrafficContext(ctx, false), s.reportAccessLogsContext(ctx))
+}
+
+// Access logs are best-effort and separate from acknowledged traffic.
+func (s *Syncer) reportAccessLogsContext(ctx context.Context) error {
 	if !s.cfg.AccessLogEnabled {
-		return
+		return nil
 	}
 	logs := s.pm.DrainAccessLogs()
-	if len(logs) == 0 {
-		return
-	}
 	for len(logs) > 0 {
-		n := len(logs)
-		if n > maxAccessLogsPerBatch {
-			n = maxAccessLogsPerBatch
-		}
-		body := map[string]interface{}{
+		n := min(len(logs), maxAccessLogsPerBatch)
+		body := map[string]any{
 			"relay_name": s.cfg.RelayName,
 			"logs":       logs[:n],
 		}
-		if err := s.post("/api/relay/access_logs", body); err != nil {
-			log.Printf("[relay] access log report failed: %v", err)
-			return
+		if err := s.post(ctx, "/api/relay/access_logs", body); err != nil {
+			return err
 		}
 		logs = logs[n:]
 	}
-}
-
-// flushAccessLogs is a best-effort final access log report on graceful shutdown.
-func (s *Syncer) flushAccessLogs() {
-	log.Println("[relay] flushing access logs before exit...")
-	s.reportAccessLogs()
+	return nil
 }
 
 // --- HTTP helpers ---
@@ -292,8 +370,8 @@ func (s *Syncer) url(path string) string {
 	return base + path
 }
 
-func (s *Syncer) get(path string) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodGet, s.url(path), nil)
+func (s *Syncer) get(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url(path), nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
@@ -301,18 +379,18 @@ func (s *Syncer) get(path string) (*http.Response, error) {
 	return s.httpClient.Do(req)
 }
 
-func (s *Syncer) post(path string, body interface{}) error {
-	_, err := s.postBytes(path, body)
+func (s *Syncer) post(ctx context.Context, path string, body any) error {
+	_, err := s.postBytes(ctx, path, body)
 	return err
 }
 
 // postBytes POSTs JSON and returns the response body for 2xx responses.
-func (s *Syncer) postBytes(path string, body interface{}) ([]byte, error) {
+func (s *Syncer) postBytes(ctx context.Context, path string, body any) ([]byte, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal body: %w", err)
 	}
-	req, err := http.NewRequest(http.MethodPost, s.url(path), bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url(path), bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}

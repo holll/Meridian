@@ -26,20 +26,11 @@ func TestMobileModalKeepsBodyScrollableAndActionsVisible(t *testing.T) {
 		}
 	}
 
-	appJS, err := web.StaticFiles.ReadFile("static/js/app.js")
-	if err != nil {
-		t.Fatalf("read embedded app JavaScript: %v", err)
-	}
-	if !strings.Contains(string(appJS), "document.getElementById('modal-body').scrollTop = 0") {
-		t.Error("opening a modal must reset the form scroll position")
-	}
-
+	// Scroll reset and backdrop behavior are exercised in Chromium by
+	// test_site_form_keeps_edits_and_resets_scroll rather than by matching JS source.
 	sitesJS, err := web.StaticFiles.ReadFile("static/js/pages/sites.js")
 	if err != nil {
 		t.Fatalf("read embedded sites JavaScript: %v", err)
-	}
-	if !strings.Contains(string(sitesJS), "openModal({ closeOnBackdrop: false })") {
-		t.Error("site add/edit form must not close when its backdrop is clicked")
 	}
 	for _, snippet := range []string{`id="m-speed"`, "speed_limit: parseInt(document.getElementById('m-speed').value || 0)"} {
 		if !strings.Contains(string(sitesJS), snippet) {

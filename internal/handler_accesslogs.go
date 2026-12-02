@@ -84,23 +84,25 @@ func (a *App) handleAccessLogs(c *gin.Context) {
 	}
 
 	var ispIPs []string
+	var ispTruncated bool
 	if isp != "" {
 		if a.GeoLite == nil {
-			empty(c, page, pageSize)
+			writeAccessLogPage(c, 0, page, pageSize, nil, false)
 			return
 		}
-		ips, err := a.DB.DistinctClientIPs(siteID, relayName, from, to)
+		ips, truncated, err := a.DB.DistinctClientIPs(c.Request.Context(), siteID, relayName, from, to, status, ipPrefix, pathPrefix)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query access logs"})
 			return
 		}
+		ispTruncated = truncated
 		for _, ip := range ips {
 			if MatchISP(a.GeoLite.Lookup(ip), isp) {
 				ispIPs = append(ispIPs, ip)
 			}
 		}
 		if len(ispIPs) == 0 {
-			empty(c, page, pageSize)
+			writeAccessLogPage(c, 0, page, pageSize, nil, ispTruncated)
 			return
 		}
 	}
@@ -123,22 +125,18 @@ func (a *App) handleAccessLogs(c *gin.Context) {
 			logs[i].Geo = a.GeoLite.Lookup(logs[i].ClientIP)
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"total":     total,
-		"page":      page,
-		"page_size": pageSize,
-		"logs":      logs,
-	})
+	writeAccessLogPage(c, total, page, pageSize, logs, ispTruncated)
 }
 
-// empty returns an empty access log page with consistent pagination fields.
-func empty(c *gin.Context, page, pageSize int) {
-	c.JSON(http.StatusOK, gin.H{
-		"total":     0,
-		"page":      page,
-		"page_size": pageSize,
-		"logs":      []AccessLogRow{},
-	})
+func writeAccessLogPage(c *gin.Context, total int64, page, pageSize int, logs []AccessLogRow, ispTruncated bool) {
+	if logs == nil {
+		logs = []AccessLogRow{}
+	}
+	result := gin.H{"total": total, "page": page, "page_size": pageSize, "logs": logs}
+	if ispTruncated {
+		result["isp_truncated"] = true
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 // handleAccessLogStats returns aggregated access log statistics for the analysis page.

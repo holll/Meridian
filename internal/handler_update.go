@@ -3,23 +3,36 @@ package internal
 import (
 	"net/http"
 
+	"meridian/internal/selfupdate"
+
 	"github.com/gin-gonic/gin"
 )
 
 // handleUpdateCheck reports the current panel version and the latest GitHub
 // release. GET /api/admin/update/check (panel JWT)
 func (a *App) handleUpdateCheck(c *gin.Context) {
-	latest := ""
-	if a.Updater != nil {
-		if v, err := a.Updater.LatestVersion(); err == nil {
-			latest = v
-		}
+	c.Header("Cache-Control", "no-store")
+	result := manualUpdate(panelManualUpdate)
+	result["current"] = a.Version
+	if a.Releases == nil {
+		result["error"] = "未配置版本查询"
+		c.JSON(http.StatusServiceUnavailable, result)
+		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"current":          a.Version,
-		"latest":           latest,
-		"update_available": latest != "" && latest != a.Version,
-	})
+	latest, err := a.Releases.LatestVersion(c.Request.Context())
+	if err != nil {
+		result["error"] = "无法查询最新发布版本，请稍后重试"
+		c.JSON(http.StatusBadGateway, result)
+		return
+	}
+	n, comparable := selfupdate.CompareStable(latest, a.Version)
+	result["latest"] = latest
+	result["comparable"] = comparable
+	result["update_available"] = comparable && n > 0
+	if !comparable {
+		result["reason"] = "当前构建的版本无法自动比较，请在发布页手动核对。"
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 // handleAdminSettings returns read-only panel information for the settings
@@ -38,11 +51,11 @@ func (a *App) handleAdminSettings(c *gin.Context) {
 // GET /api/admin/repo-info (panel JWT). Returns 200 with an error field so
 // the dialog degrades gracefully when GitHub is unreachable.
 func (a *App) handleRepoInfo(c *gin.Context) {
-	if a.Updater == nil {
+	if a.Releases == nil {
 		c.JSON(http.StatusOK, gin.H{"error": "repository info unavailable"})
 		return
 	}
-	info, err := a.Updater.RepoInfo()
+	info, err := a.Releases.RepoInfo(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"error": "无法获取仓库信息"})
 		return
@@ -50,14 +63,21 @@ func (a *App) handleRepoInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, info)
 }
 
-// handleUpdateStart triggers the panel self-update in the background; the
-// process execs itself with the new binary on success.
-// POST /api/admin/update (panel JWT)
+const panelManualUpdate = "请在 Master 主机运行 bash install.sh update；Windows 请从 GitHub Releases 下载并手动更新。"
+const relayManualUpdate = "请在对应节点主机运行 bash install-relay.sh update。"
+
+func manualUpdate(reason string) gin.H {
+	return gin.H{"status": "manual_required", "available": false, "update_available": false, "reason": reason}
+}
+
+func rejectOnlineUpdate(c *gin.Context, reason string) {
+	c.Header("Cache-Control", "no-store")
+	result := manualUpdate(reason)
+	result["error"] = reason
+	c.JSON(http.StatusConflict, result)
+}
+
+// Keep the endpoint for older panels but never imply that a job was accepted.
 func (a *App) handleUpdateStart(c *gin.Context) {
-	if a.Updater == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "self-update not available"})
-		return
-	}
-	a.Updater.UpdateAsync()
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	rejectOnlineUpdate(c, panelManualUpdate)
 }

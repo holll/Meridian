@@ -25,10 +25,9 @@ type App struct {
 	loginLimiter    *loginRateLimiter
 	limiterOnce     sync.Once
 	TrustedProxies  []*net.IPNet
-	GeoLite         *GeoLite            // IP geolocation/ASN lookup; nil when unavailable
-	UpdateRequests  UpdateRequestStore  // one-shot relay self-update requests
-	Version         string              // panel version (set from main via ldflags)
-	Updater         *selfupdate.Updater // panel self-updater; nil disables
+	GeoLite         *GeoLite           // IP geolocation/ASN lookup; nil when unavailable
+	Version         string             // panel version (set from main via ldflags)
+	Releases        *selfupdate.Client // read-only release metadata; nil disables
 }
 
 const (

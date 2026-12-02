@@ -193,46 +193,35 @@ func TestCustomUAProfileIsConsistentAcrossHTTPWebSocketAndRedirects(t *testing.T
 		assertIdentity(t, header)
 	})
 
-	t.Run("redirect", func(t *testing.T) {
-		calls := 0
-		var followedHeaders http.Header
-		transport := &clientTransport{
-			client: &http.Client{
-				Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-					calls++
-					if calls == 1 {
-						return &http.Response{
-							StatusCode: http.StatusFound,
-							Header:     http.Header{"Location": []string{"https://media.example.com/Videos/1/stream"}},
-							Body:       io.NopCloser(strings.NewReader("")),
-							Request:    request,
-						}, nil
-					}
-					followedHeaders = request.Header.Clone()
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     make(http.Header),
-						Body:       io.NopCloser(strings.NewReader("ok")),
-						Request:    request,
-					}, nil
-				}),
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					applyUAProfileHeaders(req.Header, profile)
-					return nil
-				},
-			},
+	t.Run("same-origin playback redirect", func(t *testing.T) {
+		headers := make(chan http.Header, 1)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			switch req.URL.Path {
+			case "/emby/Videos/1/stream":
+				http.Redirect(w, req, "/stream", http.StatusFound)
+			case "/stream":
+				headers <- req.Header.Clone()
+				_, _ = io.WriteString(w, "ok")
+			default:
+				http.NotFound(w, req)
+			}
+		}))
+		defer upstream.Close()
+		pm := NewProxyManager(nil)
+		if err := pm.StartSite(Site{ID: 1, Name: "ua", PathPrefix: "/demo", TargetURL: upstream.URL + "/emby", PlaybackTargetURL: upstream.URL, PlaybackMode: "redirect", UAMode: "custom", CustomUserAgent: profile.UserAgent, CustomClient: profile.Client, CustomVersion: profile.Version}); err != nil {
+			t.Fatal(err)
 		}
-		request := httptest.NewRequest(http.MethodGet, "https://api.example.com/Videos/1/stream", nil)
+		request := httptest.NewRequest(http.MethodGet, "/demo/Videos/1/stream", nil)
 		request.Header.Set("X-Emby-Authorization", authorization)
-		applyUAProfileHeaders(request.Header, profile)
-		response, err := transport.RoundTrip(request)
-		if err != nil {
-			t.Fatalf("follow redirect: %v", err)
+		recorder := httptest.NewRecorder()
+		if !pm.TryServe(recorder, request) || recorder.Code != http.StatusOK || recorder.Body.String() != "ok" {
+			t.Fatalf("playback response=%d %s", recorder.Code, recorder.Body.String())
 		}
-		response.Body.Close()
-		if calls != 2 {
-			t.Fatalf("calls = %d, want 2", calls)
+		select {
+		case header := <-headers:
+			assertIdentity(t, header)
+		default:
+			t.Fatal("expected a same-origin playback redirect")
 		}
-		assertIdentity(t, followedHeaders)
 	})
 }

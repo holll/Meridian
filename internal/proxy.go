@@ -3,7 +3,9 @@ package internal
 import (
 	"bufio"
 	"context"
+	"crypto/sha1" // #nosec G505 -- SHA-1 is required by RFC 6455 for the non-secret handshake challenge.
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,31 +21,29 @@ import (
 	"time"
 )
 
-type clientTransport struct {
-	client *http.Client
-}
-
-func (t *clientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req.RequestURI = ""     // http.Client.Do rejects non-empty RequestURI
-	return t.client.Do(req) // #nosec G704 -- request target is the administrator-configured, validated upstream, never attacker input
-}
-
 type ProxyInstance struct {
-	Site             Site
-	handler          http.Handler
-	startedAt        time.Time
-	bytesIn          atomic.Int64
-	bytesOut         atomic.Int64
-	reqCount         atomic.Int64
-	persistedTraffic atomic.Int64
+	Site                 Site
+	handler              http.Handler
+	startedAt            time.Time
+	closeIdleConnections func()
+	*siteTraffic
 }
 
 type ProxyManager struct {
-	mu             sync.RWMutex
-	proxies        map[int64]*ProxyInstance
-	database       *DB
-	accessLogs     *AccessLogBuffer // relay mode only; nil on master
-	trustedProxies []*net.IPNet     // CIDRs allowed to supply X-Forwarded-For / X-Real-IP
+	mu               sync.RWMutex
+	configMu         sync.Mutex // serializes route construction and publication, not requests or DB I/O
+	proxies          map[int64]*ProxyInstance
+	traffic          map[int64]*siteTraffic
+	flushGate        chan struct{}
+	routePrefix      string // Relay only, published with proxies
+	stopping         bool
+	requests         sync.WaitGroup
+	drained          chan struct{}
+	webSocketContext context.Context
+	stopWebSockets   context.CancelFunc
+	database         *DB
+	accessLogs       *AccessLogBuffer // relay mode only; nil on master
+	trustedProxies   []*net.IPNet     // CIDRs allowed to supply X-Forwarded-For / X-Real-IP
 }
 
 // SetTrustedProxies configures which peer CIDRs may supply client IP headers
@@ -65,10 +65,16 @@ func NewProxyManager(db *DB) *ProxyManager {
 	if db == nil { // relay mode — collect access logs for reporting to master
 		logs = NewAccessLogBuffer(1000)
 	}
+	wsContext, stopWebSockets := context.WithCancel(context.Background())
 	return &ProxyManager{
-		proxies:    make(map[int64]*ProxyInstance),
-		database:   db,
-		accessLogs: logs,
+		proxies:          make(map[int64]*ProxyInstance),
+		traffic:          make(map[int64]*siteTraffic),
+		flushGate:        make(chan struct{}, 1),
+		drained:          make(chan struct{}),
+		webSocketContext: wsContext,
+		stopWebSockets:   stopWebSockets,
+		database:         db,
+		accessLogs:       logs,
 	}
 }
 
@@ -77,13 +83,13 @@ func NewProxyManager(db *DB) *ProxyManager {
 // the periodic DrainTraffic() reset of the shared counters.
 type meteredWriter struct {
 	http.ResponseWriter
-	written *atomic.Int64
+	written func(int64)
 	local   *atomic.Int64
 }
 
 func (m *meteredWriter) Write(b []byte) (int, error) {
 	n, err := m.ResponseWriter.Write(b)
-	m.written.Add(int64(n))
+	m.written(int64(n))
 	if m.local != nil {
 		m.local.Add(int64(n))
 	}
@@ -108,13 +114,13 @@ func (m *meteredWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // metered request body reader. Same dual-counter design as meteredWriter.
 type meteredReader struct {
 	io.ReadCloser
-	read  *atomic.Int64
+	read  func(int64)
 	local *atomic.Int64
 }
 
 func (m *meteredReader) Read(p []byte) (int, error) {
 	n, err := m.ReadCloser.Read(p)
-	m.read.Add(int64(n))
+	m.read(int64(n))
 	if m.local != nil {
 		m.local.Add(int64(n))
 	}
@@ -123,15 +129,16 @@ func (m *meteredReader) Read(p []byte) (int, error) {
 
 type rateLimitedWriter struct {
 	http.ResponseWriter
+	ctx            context.Context
 	bytesPerSec    int64
-	written        *atomic.Int64
+	written        func(int64)
 	local          *atomic.Int64
 	requestWritten int64
 	start          time.Time
 }
 
 func (w *rateLimitedWriter) addBytes(n int) {
-	w.written.Add(int64(n))
+	w.written(int64(n))
 	if w.local != nil {
 		w.local.Add(int64(n))
 	}
@@ -144,14 +151,29 @@ func (w *rateLimitedWriter) Write(b []byte) (int, error) {
 		return n, err
 	}
 	totalWritten := 0
+	var wait *time.Timer
 	for len(b) > 0 {
+		if err := w.ctx.Err(); err != nil {
+			return totalWritten, err
+		}
 		elapsed := time.Since(w.start).Seconds()
 		if elapsed < 0.001 {
 			elapsed = 0.001
 		}
 		allowed := int64(elapsed*float64(w.bytesPerSec)) - w.requestWritten
 		if allowed <= 0 {
-			time.Sleep(10 * time.Millisecond)
+			const waitInterval = 10 * time.Millisecond
+			if wait == nil {
+				wait = time.NewTimer(waitInterval)
+				defer wait.Stop()
+			} else {
+				wait.Reset(waitInterval)
+			}
+			select {
+			case <-wait.C:
+			case <-w.ctx.Done():
+				return totalWritten, w.ctx.Err()
+			}
 			continue
 		}
 		chunk := b
@@ -288,23 +310,6 @@ func normalizeTargetURL(addr string) (*url.URL, error) {
 	return parsed, nil
 }
 
-func redirectHostKey(target *url.URL) string {
-	host := strings.ToLower(strings.TrimSuffix(target.Hostname(), "."))
-	if host == "" {
-		return ""
-	}
-	port := target.Port()
-	scheme := strings.ToLower(target.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	// Only match by host(:port), ignore scheme so http/https both work.
-	if port == "" || (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		return host
-	}
-	return net.JoinHostPort(host, port)
-}
-
 func singleJoiningSlash(a, b string) string {
 	aSlash := strings.HasSuffix(a, "/")
 	bSlash := strings.HasPrefix(b, "/")
@@ -352,34 +357,41 @@ func applyUpstreamURL(requestURL, upstream *url.URL) {
 var reservedPathPrefixes = []string{"/api", "/css", "/js", "/favicon"}
 
 func validatePathPrefix(prefix string) error {
+	_, err := normalizePathPrefix(prefix)
+	return err
+}
+
+// normalizePathPrefix is also used for stored rows and Relay snapshots, so
+// accepted prefixes always compare and route using the same canonical value.
+func normalizePathPrefix(prefix string) (string, error) {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == "" {
-		return fmt.Errorf("path_prefix is required")
-	}
-	if len(prefix) > 256 {
-		return fmt.Errorf("path_prefix must be at most 256 characters")
+		return "", fmt.Errorf("path_prefix is required")
 	}
 	if prefix[0] != '/' {
-		return fmt.Errorf("path_prefix must start with /")
-	}
-	if prefix == "/" {
-		return fmt.Errorf("path_prefix must not be /")
+		return "", fmt.Errorf("path_prefix must start with /")
 	}
 	if strings.Contains(prefix, "//") || strings.Contains(prefix, "..") {
-		return fmt.Errorf("path_prefix must not contain // or ..")
+		return "", fmt.Errorf("path_prefix must not contain // or ..")
+	}
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix == "" {
+		return "", fmt.Errorf("path_prefix must not be /")
+	}
+	if len(prefix) > 256 {
+		return "", fmt.Errorf("path_prefix must be at most 256 characters")
 	}
 	for _, r := range prefix {
 		if r <= 0x20 || r > 0x7e {
-			return fmt.Errorf("path_prefix must contain printable non-space ASCII only")
+			return "", fmt.Errorf("path_prefix must contain printable non-space ASCII only")
 		}
 	}
-	clean := strings.TrimRight(prefix, "/")
 	for _, reserved := range reservedPathPrefixes {
-		if clean == reserved || strings.HasPrefix(clean+"/", reserved+"/") {
-			return fmt.Errorf("path_prefix %q conflicts with a reserved panel path", prefix)
+		if prefix == reserved || strings.HasPrefix(prefix, reserved+"/") {
+			return "", fmt.Errorf("path_prefix %q conflicts with a reserved panel path", prefix)
 		}
 	}
-	return nil
+	return prefix, nil
 }
 
 func validateSiteSettings(name string, pathPrefix string, targetURL, playbackTargetURL, playbackMode string, streamHosts []string, uaMode, customUserAgent, customClient, customVersion string, quota int64, speedLimit int) error {
@@ -497,131 +509,180 @@ func prepareWebSocketUpstreamHeaders(inbound *http.Request, target *url.URL, pro
 	return header
 }
 
-func handleWebSocket(w http.ResponseWriter, r *http.Request, target *url.URL, profile UAProfile, inst *ProxyInstance, logIn, logOut *atomic.Int64) {
-	scheme := "ws"
-	if target.Scheme == "https" {
-		scheme = "wss"
-	}
-	// Hijack client connection
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "WebSocket not supported", 500)
+func (pm *ProxyManager) handleWebSocket(w *statusWriter, r *http.Request, target *url.URL, profile UAProfile, inst *ProxyInstance, logIn, logOut *atomic.Int64) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	decodedKey, err := base64.StdEncoding.DecodeString(key)
+	if r.Method != http.MethodGet || err != nil || len(decodedKey) != 16 || r.Header.Get("Sec-WebSocket-Version") != "13" {
+		http.Error(w, "Invalid WebSocket upgrade", http.StatusBadRequest)
 		return
 	}
-	clientConn, clientBuf, err := hj.Hijack()
-	if err != nil {
-		log.Printf("[WS] hijack error: %v", err)
-		return
-	}
-	defer clientConn.Close()
 
-	// Connect to upstream
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	var upstreamConn net.Conn
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopShutdown := context.AfterFunc(pm.webSocketContext, cancel)
+	defer stopShutdown()
+	handshakeCtx, finishHandshake := context.WithTimeout(ctx, 10*time.Second)
+	defer finishHandshake()
+	dialer := &net.Dialer{}
 	port := target.Port()
 	if port == "" {
-		if scheme == "wss" {
+		port = "80"
+		if target.Scheme == "https" {
 			port = "443"
-		} else {
-			port = "80"
 		}
 	}
 	host := net.JoinHostPort(target.Hostname(), port)
-	if scheme == "wss" {
-		upstreamConn, err = tls.DialWithDialer(dialer, "tcp", host, secureTLSConfig(target.Hostname()))
+	var upstream net.Conn
+	if target.Scheme == "https" {
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: secureTLSConfig(target.Hostname())}
+		upstream, err = tlsDialer.DialContext(handshakeCtx, "tcp", host)
 	} else {
-		upstreamConn, err = dialer.Dial("tcp", host)
+		upstream, err = dialer.DialContext(handshakeCtx, "tcp", host)
 	}
 	if err != nil {
-		log.Printf("[WS] upstream dial error: %v", err)
-		clientConn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		log.Printf("[WS] upstream dial: %v", err)
+		http.Error(w, "Upstream WebSocket unavailable", http.StatusBadGateway)
 		return
 	}
-	defer upstreamConn.Close()
-
-	// Send upgrade request to upstream
-	if err := upstreamConn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		log.Printf("[WS] set handshake deadline: %v", err)
-		return
-	}
-	upstreamURL := *r.URL
-	applyUpstreamURL(&upstreamURL, target)
-	reqLine := fmt.Sprintf("%s %s HTTP/1.1\r\n", r.Method, upstreamURL.RequestURI())
-	if _, err := io.WriteString(upstreamConn, reqLine); err != nil { // #nosec G705 -- net/http rejects control characters in the parsed method and RequestURI.
-		log.Printf("[WS] write request line: %v", err)
-		return
-	}
-	upstreamHeader := prepareWebSocketUpstreamHeaders(r, target, profile)
-	if err := upstreamHeader.Write(upstreamConn); err != nil {
-		log.Printf("[WS] write request headers: %v", err)
-		return
-	}
-	if _, err := io.WriteString(upstreamConn, "\r\n"); err != nil {
-		log.Printf("[WS] finish request headers: %v", err)
-		return
-	}
-	if err := upstreamConn.SetWriteDeadline(time.Time{}); err != nil {
-		log.Printf("[WS] clear handshake deadline: %v", err)
+	defer upstream.Close()
+	stopUpstream := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+	defer stopUpstream()
+	deadline, _ := handshakeCtx.Deadline()
+	if err := upstream.SetDeadline(deadline); err != nil {
+		http.Error(w, "Upstream WebSocket unavailable", http.StatusBadGateway)
 		return
 	}
 
-	log.Printf("[WS] tunnel established: client <-> %s", target.Host)
+	upstreamReq := r.Clone(handshakeCtx)
+	applyUpstreamURL(upstreamReq.URL, target)
+	upstreamReq.RequestURI, upstreamReq.Host = "", target.Host
+	upstreamReq.Body, upstreamReq.ContentLength, upstreamReq.TransferEncoding = nil, 0, nil
+	upstreamReq.Header = prepareWebSocketUpstreamHeaders(r, target, profile)
+	if err := upstreamReq.Write(upstream); err != nil {
+		http.Error(w, "Upstream WebSocket unavailable", http.StatusBadGateway)
+		return
+	}
+	// Limit the handshake header without discarding already-buffered frames.
+	limited := &io.LimitedReader{R: upstream, N: 64 << 10}
+	upstreamBuf := bufio.NewReader(limited)
+	resp, err := http.ReadResponse(upstreamBuf, upstreamReq)
+	if err != nil || !validWebSocketResponse(resp, key) {
+		http.Error(w, "Invalid upstream WebSocket upgrade", http.StatusBadGateway)
+		return
+	}
+	limited.N = 1<<63 - 1
+	if err := upstream.SetDeadline(time.Time{}); err != nil {
+		http.Error(w, "Upstream WebSocket unavailable", http.StatusBadGateway)
+		return
+	}
 
-	// Bidirectional copy. Wait for both directions to finish so that byte
-	// counters are complete when the caller reads them for access logging.
-	// Shared counters feed traffic reporting; log counters feed access logs
-	// and are immune to the periodic DrainTraffic() reset.
+	client, clientBuf, err := w.Hijack()
+	if err != nil {
+		http.Error(w, "WebSocket upgrade unavailable", http.StatusInternalServerError)
+		return
+	}
+	defer client.Close()
+	stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopClient()
+	if err := client.SetDeadline(deadline); err != nil {
+		return
+	}
+	// Only a verified switching-protocols response is sent after hijacking.
+	resp.Header.Del("Content-Length")
+	resp.Header.Del("Transfer-Encoding")
+	if _, err := clientBuf.WriteString("HTTP/1.1 101 Switching Protocols\r\n"); err != nil {
+		return
+	}
+	if err := resp.Header.Write(clientBuf); err != nil {
+		return
+	}
+	if _, err := clientBuf.WriteString("\r\n"); err != nil {
+		return
+	}
+	if err := clientBuf.Flush(); err != nil {
+		return
+	}
+	w.status = http.StatusSwitchingProtocols
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+	finishHandshake()
+
 	done := make(chan struct{}, 2)
 	go func() {
-		n, _ := io.Copy(upstreamConn, clientBuf)
-		inst.bytesIn.Add(n)
-		logIn.Add(n)
+		_, _ = io.Copy(wsMeter{upstream, inst.addIn, logIn}, clientBuf)
 		done <- struct{}{}
 	}()
 	go func() {
-		n, _ := io.Copy(clientConn, upstreamConn)
-		inst.bytesOut.Add(n)
-		logOut.Add(n)
+		_, _ = io.Copy(wsMeter{client, inst.addOut, logOut}, upstreamBuf)
 		done <- struct{}{}
 	}()
 	<-done
+	_ = client.Close()
+	_ = upstream.Close()
 	<-done
 }
 
-func (pm *ProxyManager) StartSite(site Site) error {
+func validWebSocketResponse(resp *http.Response, key string) bool {
+	if resp == nil || resp.StatusCode != http.StatusSwitchingProtocols || !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, value := range resp.Header.Values("Connection") {
+		for token := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				digest := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) // #nosec G401 -- RFC 6455 signature, not a credential digest.
+				return resp.Header.Get("Sec-WebSocket-Accept") == base64.StdEncoding.EncodeToString(digest[:])
+			}
+		}
+	}
+	return false
+}
+
+type wsMeter struct {
+	io.Writer
+	add   func(int64)
+	local *atomic.Int64
+}
+
+func (w wsMeter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.add(int64(n))
+	w.local.Add(int64(n))
+	return n, err
+}
+
+func (pm *ProxyManager) buildSite(site Site, counters *siteTraffic) (*ProxyInstance, error) {
 	target, err := normalizeTargetURL(site.TargetURL)
 	if err != nil {
-		return fmt.Errorf("invalid target URL: %w", err)
+		return nil, fmt.Errorf("invalid target URL: %w", err)
 	}
 	var playbackTarget *url.URL
 	if strings.TrimSpace(site.PlaybackTargetURL) != "" {
 		playbackTarget, err = normalizeTargetURL(site.PlaybackTargetURL)
 		if err != nil {
-			return fmt.Errorf("invalid playback target URL: %w", err)
+			return nil, fmt.Errorf("invalid playback target URL: %w", err)
 		}
 	}
 
-	// Build playback hosts set from target + playback_target_url + stream_hosts.
-	// The main target host must be included so that cover-image and other
-	// API responses that redirect back to the Emby server are followed
-	// through the proxy rather than leaked to the client as bare 302s.
+	// Playback can follow only configured origins, including redirects back
+	// to the main Emby origin. Artwork is restricted to the first origin.
 	playbackHostsSet := make(map[string]bool)
-	playbackHostsSet[redirectHostKey(target)] = true
+	playbackHostsSet[redirectOrigin(target)] = true
 	if playbackTarget != nil {
-		playbackHostsSet[redirectHostKey(playbackTarget)] = true
+		playbackHostsSet[redirectOrigin(playbackTarget)] = true
 	}
 	var extraHosts []string
 	if strings.TrimSpace(site.StreamHosts) != "" {
 		if err := json.Unmarshal([]byte(site.StreamHosts), &extraHosts); err != nil {
-			return fmt.Errorf("invalid stream_hosts: %w", err)
+			return nil, fmt.Errorf("invalid stream_hosts: %w", err)
 		}
 	}
 	for _, raw := range extraHosts {
 		parsed, err := normalizeTargetURL(raw)
 		if err != nil {
-			return fmt.Errorf("invalid stream host %q: %w", raw, err)
+			return nil, fmt.Errorf("invalid stream host %q: %w", raw, err)
 		}
-		playbackHostsSet[redirectHostKey(parsed)] = true
+		playbackHostsSet[redirectOrigin(parsed)] = true
 		if playbackTarget == nil {
 			playbackTarget = parsed
 		}
@@ -636,10 +697,9 @@ func (pm *ProxyManager) StartSite(site Site) error {
 
 	profile, err := resolveSiteUAProfile(site)
 	if err != nil {
-		return fmt.Errorf("invalid UA profile: %w", err)
+		return nil, fmt.Errorf("invalid UA profile: %w", err)
 	}
-	inst := &ProxyInstance{Site: site, startedAt: time.Now()}
-	inst.persistedTraffic.Store(site.TrafficUsed)
+	inst := &ProxyInstance{Site: site, startedAt: time.Now(), siteTraffic: counters}
 
 	isRedirectMode := playbackTarget != nil && site.PlaybackMode == "redirect"
 	proxyTransport := http.DefaultTransport.(*http.Transport).Clone()
@@ -674,15 +734,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 	}
 
 	if isRedirectMode {
-		proxy.Transport = &clientTransport{
-			client: &http.Client{
-				Transport: proxyTransport,
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					applyUAProfileHeaders(req.Header, profile)
-					return nil
-				},
-			},
-		}
+		proxy.Transport = &redirectTransport{transport: proxyTransport, origins: playbackHostsSet, profile: profile}
 	}
 
 	// Speed limit in bytes/sec (field is in Mbps, 0 = unlimited)
@@ -707,7 +759,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			}
 			pm.logAccess(AccessLogEntry{
 				Timestamp: time.Now().Unix(),
-				SiteID:    site.ID,
+				SiteID:    inst.Site.ID,
 				ClientIP:  clientIP,
 				Method:    r.Method,
 				Path:      r.URL.Path,
@@ -719,7 +771,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		}()
 
 		if site.TrafficQuota > 0 {
-			currentUsed := inst.persistedTraffic.Load() + inst.bytesIn.Load() + inst.bytesOut.Load()
+			currentUsed := inst.total.Load()
 			if currentUsed >= site.TrafficQuota {
 				log.Printf("[%s] quota exceeded (%d/%d bytes), rejecting %s", site.Name, currentUsed, site.TrafficQuota, r.URL.Path)
 				sw.Header().Set("Content-Type", "application/json")
@@ -735,7 +787,7 @@ func (pm *ProxyManager) StartSite(site Site) error {
 				wsTarget = target
 			}
 			log.Printf("[%s] websocket -> %s %s", site.Name, wsTarget.Host, r.URL.Path)
-			handleWebSocket(sw, r, wsTarget, profile, inst, &reqBytesIn, &reqBytesOut)
+			pm.handleWebSocket(sw, r, wsTarget, profile, inst, &reqBytesIn, &reqBytesOut)
 			return
 		}
 
@@ -750,43 +802,31 @@ func (pm *ProxyManager) StartSite(site Site) error {
 			}
 		}
 
-		if r.Body != nil {
-			r.Body = &meteredReader{ReadCloser: r.Body, read: &inst.bytesIn, local: &reqBytesIn}
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = &meteredReader{ReadCloser: r.Body, read: inst.addIn, local: &reqBytesIn}
 		}
 
 		var rw http.ResponseWriter
 		if speedLimitBytes > 0 {
 			rw = &rateLimitedWriter{
 				ResponseWriter: sw,
+				ctx:            r.Context(),
 				bytesPerSec:    speedLimitBytes,
-				written:        &inst.bytesOut,
+				written:        inst.addOut,
 				local:          &reqBytesOut,
 				start:          time.Now(),
 			}
 		} else {
-			rw = &meteredWriter{ResponseWriter: sw, written: &inst.bytesOut, local: &reqBytesOut}
+			rw = &meteredWriter{ResponseWriter: sw, written: inst.addOut, local: &reqBytesOut}
 		}
 
-		// httputil.ReverseProxy panics with "net/http: abort Handler" when the
-		// client disconnects mid-stream. This is expected behavior, not a bug.
-		defer func() {
-			if p := recover(); p != nil {
-				if s, ok := p.(string); ok && s == "net/http: abort Handler" {
-					log.Printf("[%s] client disconnected: %s", site.Name, r.URL.Path)
-					return
-				}
-				panic(p) // re-panic for unexpected panics
-			}
-		}()
+		if isRedirectMode {
+			r = r.WithContext(context.WithValue(r.Context(), redirectClassKey{}, classifyRedirect(r)))
+		}
 		proxy.ServeHTTP(rw, r)
 	})
 
 	inst.handler = handler
-
-	pm.mu.Lock()
-	delete(pm.proxies, site.ID)
-	pm.proxies[site.ID] = inst
-	pm.mu.Unlock()
 
 	if len(playbackHostsSet) > 0 {
 		hosts := make([]string, 0, len(playbackHostsSet))
@@ -798,53 +838,13 @@ func (pm *ProxyManager) StartSite(site Site) error {
 		log.Printf("[%s] proxy %s -> %s (UA: %s)", site.Name, site.PathPrefix, site.TargetURL, site.UAMode)
 	}
 
-	return nil
+	inst.closeIdleConnections = proxyTransport.CloseIdleConnections
+	return inst, nil
 }
 
-func (pm *ProxyManager) StopSite(id int64) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	if inst, ok := pm.proxies[id]; ok {
-		pm.flushProxyTraffic(inst)
-		delete(pm.proxies, id)
-	}
-}
-
-// TryServe routes an incoming request to the matching proxy site by path prefix.
-// It strips the site prefix before calling the site handler. Returns false if no
-// site prefix matches the request path.
+// TryServe routes a Master request whose global prefix was already stripped.
 func (pm *ProxyManager) TryServe(w http.ResponseWriter, r *http.Request) bool {
-	pm.mu.RLock()
-	var best *ProxyInstance
-	bestLen := 0
-	for _, inst := range pm.proxies {
-		prefix := inst.Site.PathPrefix
-		if len(prefix) > bestLen && (r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/")) {
-			best = inst
-			bestLen = len(prefix)
-		}
-	}
-	pm.mu.RUnlock()
-
-	if best == nil {
-		return false
-	}
-
-	// Strip the site prefix so the upstream sees the bare path.
-	r2 := r.Clone(r.Context())
-	r2.URL.Path = strings.TrimPrefix(r.URL.Path, best.Site.PathPrefix)
-	if r2.URL.Path == "" {
-		r2.URL.Path = "/"
-	}
-	if r.URL.RawPath != "" {
-		r2.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, best.Site.PathPrefix)
-		if r2.URL.RawPath == "" {
-			r2.URL.RawPath = "/"
-		}
-	}
-
-	best.handler.ServeHTTP(w, r2)
-	return true
+	return pm.tryServe(w, r, false)
 }
 
 func (pm *ProxyManager) IsRunning(id int64) bool {
@@ -869,101 +869,6 @@ func (pm *ProxyManager) StartAllEnabled() (int, error) {
 	return len(sites), nil
 }
 
-// Flush traffic counters to DB periodically
-func (pm *ProxyManager) FlushTraffic() {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-	for _, inst := range pm.proxies {
-		pm.flushProxyTraffic(inst)
-	}
-}
-
-func (pm *ProxyManager) flushProxyTraffic(inst *ProxyInstance) {
-	in := inst.bytesIn.Swap(0)
-	out := inst.bytesOut.Swap(0)
-	if in == 0 && out == 0 {
-		return
-	}
-	log.Printf("[%s] flush traffic: in=%d out=%d", inst.Site.Name, in, out)
-	if pm.database == nil {
-		// relay mode — restore counters; caller drains via DrainTraffic
-		inst.bytesIn.Add(in)
-		inst.bytesOut.Add(out)
-		return
-	}
-	if err := pm.database.addTraffic(inst.Site.ID, in, out); err != nil {
-		inst.bytesIn.Add(in)
-		inst.bytesOut.Add(out)
-		log.Printf("[%s] failed to flush traffic: %v", inst.Site.Name, err)
-		return
-	}
-	delta := in + out
-	inst.persistedTraffic.Add(delta)
-	inst.Site.TrafficUsed += delta
-}
-
-// SiteTrafficDelta holds an atomic traffic snapshot for one site.
-type SiteTrafficDelta struct {
-	SiteID   int64
-	BytesIn  int64
-	BytesOut int64
-}
-
-// DrainTraffic atomically swaps all traffic counters to zero and returns the
-// deltas. Used by relay nodes to collect traffic before reporting to Master.
-func (pm *ProxyManager) DrainTraffic() []SiteTrafficDelta {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-	var deltas []SiteTrafficDelta
-	for _, inst := range pm.proxies {
-		in := inst.bytesIn.Swap(0)
-		out := inst.bytesOut.Swap(0)
-		if in == 0 && out == 0 {
-			continue
-		}
-		deltas = append(deltas, SiteTrafficDelta{
-			SiteID:   inst.Site.ID,
-			BytesIn:  in,
-			BytesOut: out,
-		})
-	}
-	return deltas
-}
-
-// ApplyConfig reconciles the proxy manager's running set against a new site
-// list. Sites that are enabled but not running are started; running sites that
-// are missing from the new list (or disabled) are stopped.
-func (pm *ProxyManager) ApplyConfig(sites []Site) {
-	desired := make(map[int64]Site, len(sites))
-	for _, s := range sites {
-		if s.Enabled {
-			desired[s.ID] = s
-		}
-	}
-
-	// Stop proxies that are no longer desired
-	pm.mu.Lock()
-	var toStop []int64
-	for id := range pm.proxies {
-		if _, ok := desired[id]; !ok {
-			toStop = append(toStop, id)
-		}
-	}
-	pm.mu.Unlock()
-	for _, id := range toStop {
-		pm.StopSite(id)
-	}
-
-	// Start proxies that are desired but not running
-	for id, s := range desired {
-		if !pm.IsRunning(id) {
-			if err := pm.StartSite(s); err != nil {
-				log.Printf("[relay] failed to start site %s: %v", s.Name, err)
-			}
-		}
-	}
-}
-
 func (pm *ProxyManager) GetRunningCount() int {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
@@ -978,17 +883,6 @@ func (pm *ProxyManager) GetSiteRuntime(id int64) (requests int64, startedAt time
 		return 0, time.Time{}, false
 	}
 	return inst.reqCount.Load(), inst.startedAt, true
-}
-
-// GracefulShutdown flushes all in-flight traffic counters and removes all proxy registrations.
-func (pm *ProxyManager) GracefulShutdown(ctx context.Context) {
-	pm.FlushTraffic()
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	for _, inst := range pm.proxies {
-		log.Printf("[%s] shutting down...", inst.Site.Name)
-	}
-	pm.proxies = make(map[int64]*ProxyInstance)
 }
 
 // GetTotalRequests returns total request count across all proxies

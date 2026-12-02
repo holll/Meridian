@@ -49,6 +49,51 @@ func TestMigrateAddsCustomUAColumnsForLegacyDatabases(t *testing.T) {
 	}
 }
 
+func TestMigrateCanonicalPrefixesAndRejectsAmbiguity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "paths.db")
+	db, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeSite := func(name string) int64 {
+		t.Helper()
+		site, err := db.CreateSite(name, "/"+name, "http://127.0.0.1:8096", "", "direct", "[]", "infuse", 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return site.ID
+	}
+	a, b, c := makeSite("unique"), makeSite("dup"), makeSite("other")
+	if _, err := db.DB.Exec("UPDATE sites SET path_prefix=CASE id WHEN ? THEN '/unique/' WHEN ? THEN '/dup/' END WHERE id IN (?,?)", a, c, a, c); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the original DB handle open to prove the failed reopen does not
+	// mutate even a nonconflicting prefix in the same migration transaction.
+	if bad, err := OpenDB(path); err == nil {
+		bad.Close()
+		t.Fatal("ambiguous canonical paths unexpectedly migrated")
+	} else if !strings.Contains(err.Error(), fmt.Sprintf("sites %d and %d both use %q", b, c, "/dup")) {
+		t.Fatalf("unhelpful collision error: %v", err)
+	}
+	if preserved, err := db.GetSite(a); err != nil || preserved.PathPrefix != "/unique/" {
+		t.Fatalf("migration changed unrelated site: %+v err=%v", preserved, err)
+	}
+	if _, err := db.DB.Exec("UPDATE sites SET path_prefix='/fixed/' WHERE id=?", c); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db, err = OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for id, want := range map[int64]string{a: "/unique", b: "/dup", c: "/fixed"} {
+		if s, err := db.GetSite(id); err != nil || s.PathPrefix != want {
+			t.Fatalf("site %d = %+v err=%v, want %s", id, s, err, want)
+		}
+	}
+}
+
 func TestMigrateSerializesConcurrentLegacyDatabaseOpens(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "concurrent-legacy.DB")
 	createLegacySiteDatabase(t, dbPath, false)
@@ -499,14 +544,17 @@ func TestDistinctClientIPs(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddAccessLogs: %v", err)
 	}
-	ips, err := app.DB.DistinctClientIPs(0, "", 0, 0)
+	ips, truncated, err := app.DB.DistinctClientIPs(t.Context(), 0, "", 0, 0, 0, "", "")
+	if truncated {
+		t.Fatal("unexpected truncated IP result")
+	}
 	if err != nil {
 		t.Fatalf("DistinctClientIPs: %v", err)
 	}
 	if len(ips) != 2 {
 		t.Fatalf("distinct ips = %v, want 2 entries", ips)
 	}
-	ips, err = app.DB.DistinctClientIPs(2, "", 0, 0)
+	ips, _, err = app.DB.DistinctClientIPs(t.Context(), 2, "", 0, 0, 0, "", "")
 	if err != nil {
 		t.Fatalf("DistinctClientIPs site filter: %v", err)
 	}

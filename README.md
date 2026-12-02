@@ -50,7 +50,7 @@ Meridian 把这些事情打包成一个单二进制程序，带管理界面，�
 
 ## 快速部署
 
-### Linux / macOS — 一键安装（适用于已发布版本）
+### Linux amd64 / arm64 — 一键安装（适用于已发布版本）
 
 一行命令进入精简菜单：安装、更新到最新版、修改管理员密码、卸载。
 
@@ -66,17 +66,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/instal
 bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install-relay.sh)
 ```
 
-> 首次安装从 GitHub Releases 下载最新二进制，并使用同一 Release 中的 `SHA256SUMS` 强制校验。systemd 部署默认使用独立的非 root 用户。重复运行 `install` 不会更新程序，只用于补充或重新配置面板域名。
+> 首次安装使用同一 Release 的 `SHA256SUMS` 校验二进制。systemd 服务分别以 `meridian` 和 `meridian-relay` 运行；二进制与 `.env` 仍由 root 管理。`update` 会迁移能识别的旧安装器 unit，自定义 unit/覆盖配置需管理员检查。不要把可执行文件放进业务服务可写的目录。重复运行 `install` 不会更新程序。
 
 也可以直接指定操作：
 
 ```bash
 # Master：首次安装
 bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install.sh) install
-
-# Master：非交互配置面板域名
-bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install.sh) install \
-  --domain panel.example.com --email admin@example.com -y
 
 # Master：更新（自动备份 + 健康检查 + 失败回滚）
 bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install.sh) update
@@ -103,9 +99,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/instal
 bash <(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install-relay.sh) uninstall
 ```
 
-更新和改密会在内部自动创建一致性备份、执行健康检查并在失败时回滚；这些内部操作不再作为公开菜单命令。备份默认保存在 `/opt/meridian-backups`，权限为 `0600`，请按敏感文件保管。卸载默认保留数据和备份；`--purge` 才删除数据。
+面板只检查发布版本，不下载或替换任何运行中的程序；请在各自的主机执行 CLI 更新，**先更新 Master，再更新 Relay**。Linux 安装操作依赖 `flock`（通常由 `util-linux` 提供）；同一安装目录只允许一个操作，所有下载二进制均校验 `SHA256SUMS`，然后原子替换。systemd 上健康检查失败会恢复旧程序与 unit，并恢复原运行状态；无 systemd 时需手动启动验证。
 
-反向代理请参考 `docs/nginx-site.conf` 自行配置。
+Master 更新和离线改密会创建一致性备份。备份默认保存在 `/opt/meridian-backups`，权限为 `0600`，请按敏感文件保管。若升级后的数据迁移阻止旧程序启动，安装器会报回滚未通过并保留备份供管理员检查，不会静默覆盖数据库。卸载默认保留数据和备份；`--purge` 才删除数据。
+
+### 管理域与业务域分离
+
+未设置 `PANEL_HOST` 时，只能从本机回环地址打开面板。此时远程初始化可先用 `ssh -L 9090:127.0.0.1:9090 user@server`，再访问 `http://localhost:9090`；一旦设置了 `PANEL_HOST`，不能再通过 localhost 进入管理界面。公网部署参考 [Nginx 示例](docs/nginx-site.conf)：
+
+1. 把当前播放域保留给业务，不改变播放器里已配置的 URL；新增一个单独的管理域指向同一台 Master。
+2. 在 Master `.env` 设置 `PANEL_HOST=panel.example.com` 和 `MEDIA_ORIGIN=https://media.example.com`。业务也可完全由 Relay 承载，把 `MEDIA_ORIGIN` 改为 Relay 的公开地址。未设置它时面板仅显示访问路径。
+3. 同机 Nginx 部署时使用 `PANEL_BIND_ADDR=127.0.0.1` 和 `TRUSTED_PROXY_CIDRS=127.0.0.1/32`。Nginx 保留原始 `Host` 并覆盖 `X-Forwarded-Proto`，不要信任客户端提供的转发头。保留 `MASTER_URL` 指向能访问 Master Relay API 的管理域。
+4. 重启后使用新管理域登录。升级旧版本会撤销旧格式会话；改密也会撤销已有面板会话，而不是等待过期。
 
 ### Windows
 
@@ -115,17 +120,20 @@ $env:JWT_SECRET = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max
 .\meridian.exe
 ```
 
-> Windows 二进制下载同样依赖 GitHub Releases。没有已发布版本时，请使用源码构建。
+> Release 为 Master 和 Relay 提供 Linux amd64/arm64、Windows amd64 二进制；Windows 更新需要停止旧进程、备份数据，并在校验下载包后手动替换。macOS 不提供预编译包，请使用源码构建。
 
 ### 从源码构建
 
 ```bash
 git clone https://github.com/holll/Meridian.git && cd Meridian
-go build -o meridian .
+go build -o meridian ./cmd/meridian
+go build -o meridian-relay ./cmd/meridian-relay
 JWT_SECRET=$(openssl rand -hex 32) ./meridian
 ```
 
-未配置域名时访问 `http://你的IP:9090`；配置后访问对应的 `https://面板域名`。首次打开会要求输入管理员账号、8–72 字节的密码，以及安装完成时显示的初始化令牌。也可以预先设置 `SETUP_TOKEN` 环境变量。
+`go build -o meridian .` 兼容既有构建命令，与发布入口使用同一套 Master 启动代码。未注入版本号的源码构建显示 `dev`；不自动判断该构建是否比 Release 更新。
+
+未配置管理域时在本机访问 `http://localhost:9090`；配置后访问对应的 `https://面板域名`。首次打开会要求输入管理员账号、8–72 字节的密码，以及安装完成时显示的初始化令牌。也可以预先设置 `SETUP_TOKEN` 环境变量。
 
 ---
 
@@ -149,14 +157,16 @@ unset ADMIN_PASSWORD
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `PORT` | `9090` | 管理面板监听端口（也是站点反代流量入口） |
+| `MAX_CONNECTIONS` | `0` | 本进程已接收的入站 TCP 连接数上限，`0` 不限；面板、健康检查、反代和 WebSocket 共用额度 |
 | `DB_PATH` | `meridian.db` | SQLite 数据库路径 |
-| `PANEL_BIND_ADDR` | `0.0.0.0` | 仅控制管理面板的绑定地址；域名模式由安装器设为 `127.0.0.1` |
-| `PANEL_DOMAIN` | 空 | 安装器记录的单个管理面板域名；不作为播放回源配置 |
+| `PANEL_BIND_ADDR` | `0.0.0.0` | Master 的 HTTP 监听地址；同机反代建议设 `127.0.0.1` |
+| `PANEL_HOST` | 空 | 允许提供管理面板的公开 Host，可附端口；未设置时只允许回环联机管理。该 Host 不提供业务路径 |
+| `MEDIA_ORIGIN` | 空 | 面板展示客户访问地址时使用的独立业务源，如 `https://media.example.com`；不改变路由绑定或上游地址 |
 | `JWT_SECRET` | 进程启动时随机生成 | 至少 32 字节的 JWT 签名密钥。**生产环境必须显式设置**，否则每次重启后会话全部失效 |
 | `SETUP_TOKEN` | 首次启动时随机生成 | 首次创建管理员所需的一次性初始化令牌；未设置时会写入启动日志 |
 | `TRUSTED_PROXY_CIDRS` | 空 | 允许提供 `X-Real-IP`/`X-Forwarded-For` 的反向代理 CIDR，多个值用逗号分隔；不要填写不受信任的客户端网段 |
 | `RELAY_TOKEN` | 空 | Relay 节点与 Master 通信的共享密钥（至少 32 字节），不设则 Relay API 禁用 |
-| `ACCESS_LOG` | 空 | 访问日志路径；未设置时不记录访问日志 |
+| `ACCESS_LOG` | `access.log` | Master 本地访问日志路径，同时写到 stdout；这与 Relay 上报开关独立 |
 | `GEOLITE_DB_DIR` | 二进制同目录 | IP 归属数据库目录。启动时加载 `GeoLite2-Country.mmdb` + `GeoLite2-ASN.mmdb`（自动从 `github.com/P3TERX/GeoLite.mmdb` 镜像下载）；日志/分析页展示归属国家与运营商（中文标签：中国电信/中国联通/中国移动） |
 | `GEOLITE_DISABLE` | `0` | 设为 `1` 关闭 Geo 识别（不下载不加载） |
 
@@ -165,6 +175,7 @@ unset ADMIN_PASSWORD
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `PORT` | `9091` | Relay 节点监听端口 |
+| `MAX_CONNECTIONS` | `0` | 入站 TCP 连接数上限；适用规则与 Master 相同 |
 | `PANEL_BIND_ADDR` | `0.0.0.0` | 监听地址 |
 | `MASTER_URL` | 必填 | Master 面板地址（如 `https://panel.example.com`，不带尾部斜杠） |
 | `RELAY_TOKEN` | 必填 | 与 Master 的 `RELAY_TOKEN` 完全一致 |
@@ -172,6 +183,8 @@ unset ADMIN_PASSWORD
 | `RELAY_ISP` | 空 | 运营商标识（可选）。Master 启用 GeoLite 时根据节点公网 IP 自动识别（`telecom`/`unicom`/`mobile`/`hk`/`oversea`），可留空 |
 | `ACCESS_LOG_REPORT` | `1` | 是否将逐请求访问日志上报给 Master（`0` 关闭，压测场景可关闭以降低开销） |
 | `TRUSTED_PROXY_CIDRS` | 空 | 可信反向代理网段（逗号分隔）。Relay 部署在 Nginx/CDN 后时配置，访问日志取 `X-Real-IP`/`X-Forwarded-For` 真实客户端 IP；不配置则记录对端地址 |
+
+`MAX_CONNECTIONS` 只限制入站连接，不是请求限流，也不统计出站连接。达到上限后暂停接受新连接，由操作系统的监听队列处理等待；不会发送 HTTP 429。过低的设置可能使健康检查排队。
 
 ---
 
@@ -197,7 +210,13 @@ Meridian v2 引入主从架构，支持分布式流量节点部署：
 | `POST /nodes/register` | Relay → Master | 启动时 | 注册节点（name/isp/version） |
 | `POST /access_logs` | Relay → Master | 30s | 批量上报逐请求访问日志（每批 ≤500 条） |
 
-Relay 侧同步器为 `internal/relay/sync.go` 的 `Syncer`：三个 ticker（sync/traffic/access log），`ctx` 取消时最终 flush；失败仅打日志不重试（下个周期自动补上）。Relay 无面板、无鉴权，仅暴露代理路由；Master 侧的请求全部走 JWT 或 RelayToken。
+Relay 的 `/healthz` 只有在成功应用过站点快照、且最近一次成功应用距今不超过 5 分钟时才返回 `200`；未就绪返回 `503`。配置的新鲜度与流量心跳独立；心跳成功不会让失败的配置同步变成就绪。节点继续使用上一次有效的配置，主回源与播放回源是按请求类型分工，并非自动故障切换。
+
+Relay 流量上报失败时会保留原批次，使用相同批次标识重试，Master 在 SQLite 事务中去重；升级顺序必须是 Master 先、Relay 后。Relay 的未上报数据和节点本地配额计数目前不跨进程持久化，也不提供跨节点全局硬配额。逐请求访问日志是独立的有界队列，不保证无损。Relay 没有管理界面；Master 的管理 API 与 Relay API 分别使用管理员会话和 `RELAY_TOKEN`。
+
+### 仪表盘流量趋势
+
+面板可按全部站点或单站查看已入库的上传、下载流量。`24 小时` / `7 天` 按 UTC 小时汇总，`30 天` 按 UTC 日汇总；当前时间桶可能还在累计。Master 和 Relay 上报的站点流量共用这一时间轴，不包含未刷盘或未上报的流量，也不等同于逐请求的访问日志分析。老版本混用了无时区的本地时间和 UTC，历史流量保留在原有累计统计，但不回填到趋势图。
 
 ### 访问日志管道
 
@@ -326,7 +345,7 @@ Meridian/
 
 地址没有写协议时，Meridian 会把 `域名:443`（也兼容中文全角冒号 `：443`）识别为 HTTPS；其他端口仍默认按 HTTP 处理。HTTPS 使用非 443 端口时请明确写成 `https://域名:端口`。重定向模式会把 `https://域名:443` 和省略默认端口的 `https://域名` 视为同一播放回源。
 
-如果上游实际部署在子路径下，可以直接填写完整基础路径，例如 `https://emby.example.com/emby`；Meridian 会把客户端请求路径安全地拼接到该基础路径。重定向播放模式只会跟随 GET/HEAD 播放请求，并要求重定向目标的协议、域名和端口与已配置播放回源一致，不会把 HTTPS 自动降级到 HTTP。
+如果上游实际部署在子路径下，可以直接填写完整基础路径，例如 `https://emby.example.com/emby`；Meridian 会把客户端请求路径安全地拼接到该基础路径。重定向模式只跟随 GET/HEAD 播放请求，逐跳核对协议、主机和端口，只允许站点配置的主回源、播放回源和额外流媒体来源；封面 GET/HEAD 只允许同源。最多跟随 5 跳，响应头发现阶段总计最多 30 秒，不影响最终媒体的持续传输。不跟随 HTTPS 到 HTTP；策略拒绝时将本次 3xx 原样交给客户端。
 
 设置后以下路径会路由到播放上游：
 `/Videos/`、`/emby/Videos/`、`/Audio/`、`/emby/Audio/`、`/LiveTV/`、`/emby/LiveTV/`、`/Items/.../Download`
@@ -339,7 +358,7 @@ Meridian/
 
 ### UA 身份模式
 
-每个站点可选 Infuse、Web、客户端三个预设，或选择"自定义"并填写 `User-Agent`、Emby `Client`、`Version`。自定义值会在普通 HTTP、WebSocket 以及受配置白名单约束的播放重定向请求中保持一致；`Device` 与 `DeviceId` 会原样保留。为避免请求头注入和 Emby 授权头格式损坏，自定义值只接受受限长度的可打印 ASCII 字符，`Client` 和 `Version` 不接受引号或反斜杠。
+每个站点可选 Infuse、Web、客户端三个预设，或选择“自定义”并填写 `User-Agent`、Emby `Client`、`Version`。普通 HTTP、WebSocket 和同源重定向统一应用设置，并保留已有 `Device` 与 `DeviceId`。跨源播放重定向仅保留媒体协商、范围请求和 UA 相关头，不把授权、Cookie 或自定义请求头转给另一来源。为避免请求头注入和 Emby 授权头格式损坏，自定义值只接受受限长度的可打印 ASCII 字符，`Client` 和 `Version` 不接受引号或反斜杠。
 
 ---
 

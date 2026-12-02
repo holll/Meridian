@@ -20,6 +20,7 @@ DATA_DIR="${MERIDIAN_DATA_DIR:-/opt/meridian/relay}"
 SERVICE_FILE="${MERIDIAN_SERVICE_FILE:-/etc/systemd/system/meridian-relay.service}"
 SERVICE_NAME="${MERIDIAN_SERVICE_NAME:-meridian-relay}"
 BIN_NAME="meridian-relay"
+SERVICE_USER="meridian-relay"
 ROOT_GROUP="${MERIDIAN_ROOT_GROUP:-$(id -gn 0 2>/dev/null || printf 'root')}"
 ASSUME_YES="${MERIDIAN_ASSUME_YES:-0}"
 
@@ -65,6 +66,22 @@ is_systemd() {
 
 service_is_active() {
     is_systemd && systemctl is-active --quiet "$SERVICE_NAME"
+}
+
+ensure_service_account() {
+    need_cmd getent
+    need_cmd useradd
+    local shell=/usr/sbin/nologin
+    [ -x "$shell" ] || shell=/sbin/nologin
+    [ -x "$shell" ] || fail "找不到 nologin，无法创建专用服务账号"
+    if ! getent passwd "$SERVICE_USER" >/dev/null; then
+        ! getent group "$SERVICE_USER" >/dev/null || fail "服务组 $SERVICE_USER 已存在但缺少对应用户"
+        as_root useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$shell" "$SERVICE_USER"
+    fi
+    if ! [ "$(id -u "$SERVICE_USER")" -ne 0 ] || [ "$(id -gn "$SERVICE_USER")" != "$SERVICE_USER" ] \
+        || [ "$(getent passwd "$SERVICE_USER" | cut -d: -f7)" != "$shell" ]; then
+        fail "账号 $SERVICE_USER 不是预期的非 root、不可登录专用账号"
+    fi
 }
 
 ask_yes_no() {
@@ -114,9 +131,31 @@ resolve_latest_version() {
     printf '%s\n' "$version"
 }
 
+root_managed_path() {
+    local owner mode
+    read -r owner mode < <(stat -c '%u %a' -- "$1") || return 1
+    [ "$owner" = 0 ] && [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
+}
+
+trusted_install_directory() {
+    local dir="$INSTALL_DIR"
+    [[ "$dir" == /* && "$dir" != / && "$(realpath -m -- "$dir")" == "$dir" ]] || return 1
+    while [ "$dir" != / ]; do
+        [ -d "$dir" ] && root_managed_path "$dir" || return 1
+        dir=$(dirname -- "$dir")
+    done
+}
+
+trusted_installed_binary() {
+    local binary="${INSTALL_DIR}/${BIN_NAME}"
+    trusted_install_directory && [ ! -L "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ] && root_managed_path "$binary"
+}
+
 get_current_version() {
-    if [ -x "${INSTALL_DIR}/${BIN_NAME}" ]; then
+    if trusted_installed_binary; then
         "${INSTALL_DIR}/${BIN_NAME}" --version 2>/dev/null || printf '已安装（版本未知）\n'
+    elif [ -e "${INSTALL_DIR}/${BIN_NAME}" ] || [ -L "${INSTALL_DIR}/${BIN_NAME}" ]; then
+        printf '已安装（权限不可信，未执行）\n'
     else
         printf '\n'
     fi
@@ -172,7 +211,7 @@ download_release_binary() {
 env_file_path() { printf '%s/.env\n' "$DATA_DIR"; }
 
 prompt_relay_config() {
-    local master_url relay_token relay_name relay_isp
+    local scratch="$1" master_url relay_token relay_name relay_isp
     if [ -n "$MASTER_URL" ] && [ -n "$RELAY_TOKEN" ] && [ -n "$RELAY_NAME" ]; then
         master_url=$(printf '%s' "$MASTER_URL" | sed 's|/$||')
         relay_token=$RELAY_TOKEN
@@ -196,8 +235,8 @@ prompt_relay_config() {
 
     local env_file env_tmp
     env_file=$(env_file_path)
-    env_tmp="${DATA_DIR}/.env.new"
-    as_root install -d -o root -g root -m 0755 "$DATA_DIR"
+    env_tmp="${scratch}/relay.env"
+    prepare_root_directory "$DATA_DIR"
     {
         printf 'PORT=%s\n' "$RELAY_PORT"
         printf 'PANEL_BIND_ADDR=0.0.0.0\n'
@@ -217,7 +256,16 @@ prompt_relay_config() {
 
 write_systemd_service() {
     is_systemd || return 0
-    local service_tmp
+    ensure_service_account
+    local dir service_tmp
+    for dir in "$INSTALL_DIR" "$DATA_DIR"; do
+        [ "$(realpath -e -- "$dir")" = "$dir" ] || fail "目录不得经由符号链接: $dir"
+        [ "$(as_root stat -c %u -- "$dir")" = 0 ] || fail "目录必须由 root 管理: $dir"
+        as_root chmod 0755 "$dir"
+    done
+    as_root test -L "$(env_file_path)" && fail "拒绝使用符号链接配置文件"
+    as_root chown "root:$ROOT_GROUP" "$(env_file_path)"
+    as_root chmod 0600 "$(env_file_path)"
     service_tmp=$(mktemp)
     cat > "$service_tmp" <<SVCEOF
 [Unit]
@@ -227,6 +275,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+UMask=0077
 EnvironmentFile=${DATA_DIR}/.env
 ExecStart=${INSTALL_DIR}/${BIN_NAME}
 WorkingDirectory=${DATA_DIR}
@@ -235,7 +286,6 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=${INSTALL_DIR}
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -255,33 +305,101 @@ SVCEOF
     as_root install -o root -g root -m 0644 "$service_tmp" "$SERVICE_FILE"
     rm -f -- "$service_tmp"
     as_root systemctl daemon-reload
-    as_root systemctl enable "$SERVICE_NAME" >/dev/null
+}
+
+relay_env_value() {
+    # Read the protected systemd EnvironmentFile without evaluating it as shell.
+    # shellcheck disable=SC2016 # $0 is an Awk field, not a shell expansion.
+    as_root awk -v key="$1" '
+        $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); value = $0
+        }
+        END { gsub(/^["\047]|["\047]$/, "", value); print value }
+    ' "$(env_file_path)"
 }
 
 health_url() {
-    local port
-    port=$(grep -E '^PORT=' "$(env_file_path)" 2>/dev/null | head -1 | cut -d= -f2 || printf '9091')
-    [ -n "$port" ] || port="9091"
-    printf 'http://localhost:%s/healthz\n' "$port"
+    local port bind_addr
+    port=$(relay_env_value PORT) || return 1
+    bind_addr=$(relay_env_value PANEL_BIND_ADDR) || return 1
+    port=${port:-9091}
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || return 1
+    case "$bind_addr" in
+        ''|0.0.0.0) bind_addr=127.0.0.1 ;;
+        ::) bind_addr='[::1]' ;;
+        *:*) [[ "$bind_addr" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1; bind_addr="[$bind_addr]" ;;
+        *) [[ "$bind_addr" =~ ^[0-9.]+$ ]] || return 1 ;;
+    esac
+    printf 'http://%s:%d/healthz\n' "$bind_addr" "$((10#$port))"
+}
+
+relay_ready_document() {
+    local pair='"[a-z_]+":[0-9]+|"[a-z_]+":"[a-z0-9_]+"|"[a-z_]+":true|"[a-z_]+":false'
+    local document_re="^\{($pair)(,($pair))*\}$"
+    local ready_re='[,{]"ready":true[,}]' status_re='[,{]"status":"ok"[,}]' config_re='[,{]"last_config":[1-9][0-9]*[,}]'
+    [[ "$1" =~ $document_re && "$1" =~ $ready_re && "$1" =~ $status_re && "$1" =~ $config_re ]]
 }
 
 wait_for_health() {
-    local attempts="${1:-15}" url i code
-    command -v curl >/dev/null 2>&1 || return 0
-    url=$(health_url)
+    local attempts="${1:-45}" url i code body response reason="no_response"
+    url=$(health_url) || { warn "无法从保护的 .env 解析 Relay 监听地址" >&2; return 1; }
     for ((i = 1; i <= attempts; i++)); do
-        code=$(curl --noproxy '*' --proto '=http' --connect-timeout 1 --max-time 2 \
-            -sS -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)
-        [ "$code" = "200" ] && return 0
-        sleep 1
+        if response=$(curl --noproxy '*' --globoff --proto '=http' --connect-timeout 1 --max-time 2 \
+                --max-filesize 4096 -sS -w $'\n%{http_code}' -- "$url" 2>/dev/null); then
+            code=${response##*$'\n'}
+            body=${response%$'\n'*}
+            body=${body%$'\n'} # encoding/json adds a trailing newline
+            # Match the flat Relay readiness document, not an arbitrary 200
+            # response or the mere existence of a running systemd process.
+            if [ "$code" = "200" ] && relay_ready_document "$body"; then
+                service_is_active && return 0
+                reason="unit_not_active"
+            else
+                reason=$(printf '%s\n' "$body" | sed -nE 's/.*"config_error":"([a-z0-9_]+)".*/\1/p')
+                [[ "$reason" =~ ^[a-z0-9_]{1,40}$ ]] || reason="http_${code}"
+            fi
+        fi
+        [ "$i" -eq "$attempts" ] || sleep 1
     done
-    # 进程存在且与 Master 心跳正常时 /healthz 返回 200；失联时降级 503
-    is_systemd && systemctl is-active --quiet "$SERVICE_NAME" && return 0
+    warn "Relay 尚未完成配置同步 (${reason})；请检查 Master 地址/密钥和 journalctl -u ${SERVICE_NAME} -n 30" >&2
     return 1
 }
 
-do_install() {
-    local current_binary="${INSTALL_DIR}/${BIN_NAME}" version tmp_dir
+legacy_installer_unit() {
+    is_systemd && as_root grep -Fqx 'Description=Meridian Relay distributed proxy node' "$SERVICE_FILE" \
+        && as_root grep -Fqx "ExecStart=${INSTALL_DIR}/${BIN_NAME}" "$SERVICE_FILE" \
+        && as_root grep -Fqx "EnvironmentFile=${DATA_DIR}/.env" "$SERVICE_FILE" \
+        && ! as_root grep -Eq '^[[:space:]]*(User|Group)=' "$SERVICE_FILE"
+}
+
+prepare_root_directory() {
+    local dir="$1" parent
+    [ "$(realpath -m -- "$dir")" = "$dir" ] || fail "目录必须是无符号链接的绝对路径: $dir"
+    parent=$(dirname -- "$dir")
+    if ! as_root test -d "$parent"; then
+        prepare_root_directory "$parent"
+    fi
+    if ! as_root test -d "$dir"; then
+        # mkdir must fail if a filesystem entry appeared since the test above.
+        as_root mkdir -m 0755 -- "$dir" || fail "无法创建目录: $dir"
+    fi
+    [ "$(as_root stat -c %u -- "$dir")" = 0 ] || fail "目录必须由 root 管理: $dir"
+}
+
+lock_install_directory() {
+    prepare_root_directory "$INSTALL_DIR"
+    trusted_install_directory || fail "安装目录及其父目录必须由 root 拥有且禁止组或其他用户写入: $INSTALL_DIR"
+    if [ "$(uname -s)" = "Linux" ]; then
+        need_cmd flock
+        # The open directory FD is inherited by flock and held for this entire
+        # transaction. Renaming any binary or unit does not replace the lock.
+        exec {INSTALL_LOCK_FD}< "$INSTALL_DIR" || fail "无法打开安装目录锁"
+        flock -n "$INSTALL_LOCK_FD" || fail "另一 Meridian Relay 安装、更新或卸载正在处理此目录"
+    fi
+}
+
+do_install() (
+    local install_binary="${INSTALL_DIR}/${BIN_NAME}" version tmp_dir
     need_cmd curl
     need_cmd awk
     need_cmd grep
@@ -290,76 +408,157 @@ do_install() {
     need_cmd sed
     need_cmd tr
     init_privilege
-    if [ -x "$current_binary" ]; then
+    lock_install_directory
+    if [ -e "$install_binary" ] || [ -L "$install_binary" ]; then
+        trusted_installed_binary || fail "拒绝执行权限不可信的现有二进制: $install_binary"
         info "检测到已安装的 Meridian Relay $(get_current_version)；install 不会更新，请使用 update"
+        if is_systemd; then
+            wait_for_health || fail "现有 Relay 尚未就绪，未报告安装成功"
+        else
+            warn "无 systemd，无法验证现有进程；请手动运行并检查 /healthz"
+        fi
         return 0
     fi
     version=$(resolve_latest_version)
     tmp_dir=$(mktemp -d)
+    trap 'rm -rf -- "$tmp_dir"' EXIT
     chmod 0700 "$tmp_dir"
     download_release_binary "$version" "$tmp_dir"
-    as_root install -d -o root -g "$ROOT_GROUP" -m 0755 "$INSTALL_DIR"
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "${current_binary}.new"
-    as_root mv -f "${current_binary}.new" "$current_binary"
-    rm -rf -- "$tmp_dir"
+    as_root chmod 0755 "$INSTALL_DIR"
+    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "${install_binary}.new"
+    as_root mv -f "${install_binary}.new" "$install_binary"
     if ! as_root test -f "$(env_file_path)"; then
-        prompt_relay_config
+        prompt_relay_config "$tmp_dir"
     fi
     write_systemd_service
     if is_systemd; then
-        as_root systemctl restart "$SERVICE_NAME"
-        sleep 3
-        if service_is_active; then
-            ok "Meridian Relay 服务已启动"
-        else
-            warn "服务可能未正常启动，请运行: journalctl -u ${SERVICE_NAME} -n 30"
-        fi
+        as_root systemctl restart "$SERVICE_NAME" || fail "无法启动 Relay：请查看 journalctl -u ${SERVICE_NAME} -n 30"
+        wait_for_health || fail "已写入程序与配置，但 Relay 未就绪；修正配置后重启服务再检查"
+        as_root systemctl enable "$SERVICE_NAME" >/dev/null
+        ok "Meridian Relay ${version} 已启动并完成配置同步"
     else
-        warn "未检测到 systemd；已安装二进制，请手动加载 ${DATA_DIR}/.env 后启动"
+        warn "未检测到 systemd；仅安装二进制。请手动加载 ${DATA_DIR}/.env 后启动并检查 /healthz"
     fi
-    printf '\nMeridian Relay %s 安装完成\n' "$version"
     printf '  数据目录: %s\n' "$DATA_DIR"
     printf '  配置文件: %s/.env\n' "$DATA_DIR"
+)
+
+relay_update_exit() {
+    local exit_code="$1" rollback_ok=1
+    trap - EXIT
+    trap '' INT TERM
+    if [ "$update_committed" = 0 ] && { [ "$binary_changed" = 1 ] || [ "$reload_needed" = 1 ]; }; then
+        warn "Relay 更新未通过，正在恢复上次程序、服务单元和运行状态" >&2
+        if [ "$has_systemd" = 1 ]; then
+            as_root systemctl stop "$SERVICE_NAME" || rollback_ok=0
+        fi
+        if [ "$binary_changed" = 1 ]; then
+            as_root mv -f -- "$update_stage/previous" "$current_binary" || rollback_ok=0
+        fi
+        if [ "$reload_needed" = 1 ]; then
+            if as_root mv -f -- "$previous_unit" "$SERVICE_FILE"; then
+                previous_unit=""
+            else
+                rollback_ok=0
+            fi
+            as_root systemctl daemon-reload || rollback_ok=0
+        fi
+        if [ "$was_active" = 1 ]; then
+            if ! as_root systemctl start "$SERVICE_NAME" || ! service_is_active; then
+                rollback_ok=0
+            elif [ "$was_ready" = 1 ]; then
+                wait_for_health 15 || rollback_ok=0
+            else
+                # A legacy response (or previously unhealthy service) does not
+                # prove applied-config readiness. Restore only its known state.
+                warn "旧版本未提供已就绪证明；仅验证已恢复运行，不报告配置已同步" >&2
+            fi
+        fi
+        if [ "$rollback_ok" = 1 ]; then
+            warn "已恢复上一版本及原服务运行状态" >&2
+        else
+            warn "自动恢复未完成；请检查 $update_stage、${previous_unit:-$SERVICE_FILE} 和 journalctl -u ${SERVICE_NAME} -n 30" >&2
+        fi
+        exit_code=1
+    fi
+    if [ "$rollback_ok" = 1 ]; then
+        [ -z "$update_stage" ] || as_root rm -rf -- "$update_stage"
+        [ -z "$previous_unit" ] || as_root rm -f -- "$previous_unit"
+    fi
+    [ -z "$download_stage" ] || rm -rf -- "$download_stage"
+    exit "$exit_code"
 }
 
-do_update() {
-    local current_binary="${INSTALL_DIR}/${BIN_NAME}" current_version latest_version tmp_dir
-    [ -x "$current_binary" ] || fail "Meridian Relay 尚未安装，请先运行 install"
+do_update() (
+    current_binary="${INSTALL_DIR}/${BIN_NAME}"
+    update_stage="" download_stage="" previous_unit=""
+    update_committed=0 binary_changed=0 reload_needed=0 was_active=0 was_ready=0 has_systemd=0
+    local current_version latest_version migrate_unit=0
     need_cmd curl
     need_cmd mktemp
     init_privilege
+    lock_install_directory
+    [ -e "$current_binary" ] || fail "Meridian Relay 尚未安装，请先运行 install"
+    trusted_installed_binary || fail "拒绝执行或更新权限不可信的二进制: $current_binary"
     current_version=$(get_current_version)
     latest_version=$(resolve_latest_version)
-    if [ "$current_version" = "$latest_version" ]; then
-        ok "当前已是最新版本: $latest_version"
+    if is_systemd; then
+        has_systemd=1
+        if legacy_installer_unit; then migrate_unit=1; fi
+    fi
+    if [ "$current_version" = "$latest_version" ] && [ "$migrate_unit" = "0" ]; then
+        ok "无需替换二进制，当前已是最新版本: $latest_version"
         return 0
     fi
-    tmp_dir=$(mktemp -d)
-    chmod 0700 "$tmp_dir"
-    download_release_binary "$latest_version" "$tmp_dir"
-    if is_systemd && service_is_active; then
-        as_root systemctl stop "$SERVICE_NAME"
-    fi
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$current_binary" "${PREVIOUS_BIN}.new"
-    as_root mv -f "${PREVIOUS_BIN}.new" "$PREVIOUS_BIN"
-    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "${current_binary}.new"
-    as_root mv -f "${current_binary}.new" "$current_binary"
-    rm -rf -- "$tmp_dir"
-    if is_systemd; then
-        as_root systemctl restart "$SERVICE_NAME"
-        sleep 3
-        if service_is_active; then
-            ok "已更新到 $latest_version 并重启服务"
-        else
-            warn "服务重启后可能未正常运行，请检查: journalctl -u ${SERVICE_NAME} -n 30"
-        fi
-    else
-        ok "已更新到 $latest_version（二进制已替换，请手动重启服务）"
-    fi
-}
 
-do_uninstall() {
+    trap 'relay_update_exit "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    download_stage=$(mktemp -d)
+    chmod 0700 "$download_stage"
+    download_release_binary "$latest_version" "$download_stage"
+    update_stage=$(as_root mktemp -d -- "${INSTALL_DIR}/.relay-update.XXXXXX")
+    # The old executable remains at ExecStart until the verified replacement
+    # is renamed over it. Both recovery and replacement are on this filesystem.
+    as_root cp -p -- "$current_binary" "$update_stage/previous"
+    as_root install -o root -g "$ROOT_GROUP" -m 0755 "$DOWNLOADED_BINARY" "$update_stage/candidate"
+    if [ "$has_systemd" = 1 ] && service_is_active; then
+        was_active=1
+        if wait_for_health 1 >/dev/null 2>&1; then was_ready=1; fi
+    fi
+    if [ "$migrate_unit" = 1 ]; then
+        ! as_root test -L "$SERVICE_FILE" || fail "拒绝迁移符号链接服务单元: $SERVICE_FILE"
+        previous_unit=$(as_root mktemp -- "${SERVICE_FILE}.rollback.XXXXXX")
+        as_root cp -p -- "$SERVICE_FILE" "$previous_unit"
+        reload_needed=1
+        write_systemd_service
+    fi
+
+    binary_changed=1
+    as_root mv -f -- "$update_stage/candidate" "$current_binary"
+    if [ "$has_systemd" = 1 ]; then
+        as_root systemctl restart "$SERVICE_NAME" || fail "新版本启动失败"
+        wait_for_health || fail "新版本未就绪"
+        if [ "$was_active" = 0 ]; then
+            as_root systemctl stop "$SERVICE_NAME" || fail "无法恢复原服务停止状态"
+        fi
+    fi
+    # Publish a backup without consuming the rollback copy until commit.
+    as_root cp -p -- "$update_stage/previous" "$update_stage/backup"
+    as_root mv -f -- "$update_stage/backup" "$PREVIOUS_BIN"
+    update_committed=1
+    if [ "$has_systemd" = 0 ]; then
+        warn "二进制已替换为 $latest_version；未自动重启，请手动重启服务并检查 /healthz"
+    elif [ "$was_active" = 0 ]; then
+        ok "已更新到 $latest_version 并通过配置同步检查；服务已恢复停止状态"
+    else
+        ok "已更新到 $latest_version，服务已重启并完成配置同步"
+    fi
+)
+
+do_uninstall() (
     init_privilege
+    if [ -d "$INSTALL_DIR" ]; then lock_install_directory; fi
     warn "即将卸载 Meridian Relay"
     [ "$ASSUME_YES" = "1" ] || ask_yes_no "确认卸载？" 0 || { info "已取消"; return 0; }
     if is_systemd && [ -f "$SERVICE_FILE" ]; then
@@ -381,7 +580,7 @@ do_uninstall() {
         info "数据目录已保留: $DATA_DIR"
     fi
     ok "Meridian Relay 已卸载"
-}
+)
 
 usage() {
     cat <<'USAGE'

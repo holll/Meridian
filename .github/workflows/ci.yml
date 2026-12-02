@@ -51,7 +51,17 @@ jobs:
           bash -n install-relay.sh
           shellcheck install.sh install-relay.sh
 
-      - name: Build
+      - name: Test installer transactions
         run: |
-          go build -trimpath -buildvcs=false -o meridian ./cmd/meridian
-          go build -trimpath -buildvcs=false -o meridian-relay ./cmd/meridian-relay
+          bash tests/install-systemd.sh
+          bash tests/master-update.sh
+          bash tests/relay-update.sh
+
+      - name: Build and verify entrypoints
+        run: |
+          go build -trimpath -buildvcs=false -ldflags '-X main.appVersion=v0.0.1' -o meridian ./cmd/meridian
+          go build -trimpath -buildvcs=false -ldflags '-X main.appVersion=v0.0.1' -o "$RUNNER_TEMP/meridian-root" .
+          go build -trimpath -buildvcs=false -ldflags '-X main.appVersion=v0.0.1' -o meridian-relay ./cmd/meridian-relay
+          test "$(./meridian --version)" = v0.0.1
+          test "$("$RUNNER_TEMP/meridian-root" --version)" = v0.0.1
+          test "$(./meridian-relay --version)" = v0.0.1

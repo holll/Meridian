@@ -53,17 +53,23 @@ func init() {
 
 // setupTestRouter creates a gin.Engine for testing (no static files).
 func setupTestRouter(app *App) *gin.Engine {
-	return SetupRouter(app, app.PM, nil, nil)
+	// httptest.NewRequest uses example.com when no authority is specified.
+	policy := panelOriginPolicy{authority: panelAuthority{host: "example.com"}}
+	return setupRouter(app, app.PM, nil, nil, &policy)
 }
 
 // createTestAdmin creates an admin user and returns a valid JWT token.
 func createTestAdmin(t *testing.T, app *App) string {
 	t.Helper()
-	_, err := app.DB.CreateInitialUser("admin", "correct horse battery staple")
+	id, err := app.DB.CreateInitialUser("admin", "correct horse battery staple")
 	if err != nil {
 		t.Fatalf("create test admin: %v", err)
 	}
-	token, err := GenerateToken(1, "admin")
+	identity, err := app.DB.panelIdentityByID(t.Context(), id)
+	if err != nil {
+		t.Fatalf("read test admin identity: %v", err)
+	}
+	token, err := generatePanelToken(id, "admin", identity.passwordHash)
 	if err != nil {
 		t.Fatalf("generate test token: %v", err)
 	}

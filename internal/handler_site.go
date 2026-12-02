@@ -1,11 +1,14 @@
 package internal
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -75,7 +78,10 @@ func (a *App) createSite(c *gin.Context) {
 	}
 	a.SiteLifecycleMu.Lock()
 	defer a.SiteLifecycleMu.Unlock()
-	site, err := a.DB.CreateSiteRecord(Site{
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	site, err := a.PM.commitSiteChange(Site{
+		Enabled:           true,
 		Name:              req.Name,
 		PathPrefix:        req.PathPrefix,
 		TargetURL:         req.TargetURL,
@@ -88,20 +94,10 @@ func (a *App) createSite(c *gin.Context) {
 		CustomVersion:     req.CustomVersion,
 		TrafficQuota:      req.Quota,
 		SpeedLimit:        req.SpeedLimit,
-	})
+	}, false, func(candidate Site) (*Site, error) { return a.DB.createSiteRecord(ctx, candidate) })
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		siteMutationError(c, err)
 		return
-	}
-	if site.Enabled {
-		if err := a.PM.StartSite(*site); err != nil {
-			if deleteErr := a.DB.DeleteSite(site.ID); deleteErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("start site: %v; rollback create: %v", err, deleteErr)})
-				return
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
 	}
 	c.JSON(http.StatusCreated, site)
 }
@@ -111,13 +107,6 @@ func (a *App) updateSite(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid site id"})
-		return
-	}
-	a.SiteLifecycleMu.Lock()
-	defer a.SiteLifecycleMu.Unlock()
-	oldSite, err := a.DB.GetSite(id)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "site not found"})
 		return
 	}
 	var req struct {
@@ -131,11 +120,18 @@ func (a *App) updateSite(c *gin.Context) {
 		CustomUserAgent   *string   `json:"custom_user_agent"`
 		CustomClient      *string   `json:"custom_client"`
 		CustomVersion     *string   `json:"custom_version"`
-		Quota             int64     `json:"traffic_quota"`
+		Quota             *int64    `json:"traffic_quota"`
 		SpeedLimit        *int      `json:"speed_limit"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
+		return
+	}
+	a.SiteLifecycleMu.Lock()
+	defer a.SiteLifecycleMu.Unlock()
+	oldSite, err := a.DB.GetSite(id)
+	if err != nil {
+		siteMutationError(c, err)
 		return
 	}
 	playbackTargetURL := oldSite.PlaybackTargetURL
@@ -178,44 +174,20 @@ func (a *App) updateSite(c *gin.Context) {
 	candidate.CustomUserAgent = customUserAgent
 	candidate.CustomClient = customClient
 	candidate.CustomVersion = customVersion
-	candidate.TrafficQuota = req.Quota
+	if req.Quota != nil {
+		candidate.TrafficQuota = *req.Quota
+	}
 	candidate.SpeedLimit = speedLimit
 	if err := validateSiteSettings(candidate.Name, candidate.PathPrefix, candidate.TargetURL, candidate.PlaybackTargetURL, candidate.PlaybackMode, streamHostList, candidate.UAMode, candidate.CustomUserAgent, candidate.CustomClient, candidate.CustomVersion, candidate.TrafficQuota, candidate.SpeedLimit); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := a.DB.UpdateSiteRecord(candidate); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	site, err := a.DB.GetSite(id)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	site, err := a.PM.commitSiteChange(candidate, false, func(candidate Site) (*Site, error) { return a.DB.updateSiteRecord(ctx, candidate) })
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		siteMutationError(c, err)
 		return
-	}
-	if site.Enabled {
-		if a.PM.IsRunning(id) {
-			a.PM.StopSite(id)
-		}
-		if err := a.PM.StartSite(*site); err != nil {
-			if rollbackErr := a.DB.UpdateSiteRecord(*oldSite); rollbackErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("start updated site: %v; rollback update: %v", err, rollbackErr)})
-				return
-			}
-			restoredSite, getErr := a.DB.GetSite(id)
-			if getErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("start updated site: %v; reload rollback site: %v", err, getErr)})
-				return
-			}
-			if oldSite.Enabled {
-				if restartErr := a.PM.StartSite(*restoredSite); restartErr != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("start updated site: %v; restored configuration is enabled but proxy is not running: %v", err, restartErr)})
-					return
-				}
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
 	}
 	c.JSON(http.StatusOK, site)
 }
@@ -229,9 +201,10 @@ func (a *App) deleteSite(c *gin.Context) {
 	}
 	a.SiteLifecycleMu.Lock()
 	defer a.SiteLifecycleMu.Unlock()
-	a.PM.StopSite(id)
-	if err := a.DB.DeleteSite(id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := a.PM.commitSiteChange(Site{ID: id}, true, func(Site) (*Site, error) { return nil, a.DB.deleteSite(ctx, id) }); err != nil {
+		siteMutationError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "deleted"})
@@ -246,33 +219,33 @@ func (a *App) toggleSite(c *gin.Context) {
 	}
 	a.SiteLifecycleMu.Lock()
 	defer a.SiteLifecycleMu.Unlock()
-	newState, err := a.DB.ToggleSite(id)
+	site, err := a.DB.GetSite(id)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		siteMutationError(c, err)
 		return
 	}
-	if newState {
-		site, err := a.DB.GetSite(id)
-		if err != nil {
-			if _, revertErr := a.DB.ToggleSite(id); revertErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("load site: %v; rollback toggle: %v", err, revertErr)})
-				return
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		if err := a.PM.StartSite(*site); err != nil {
-			if _, revertErr := a.DB.ToggleSite(id); revertErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("start site: %v; rollback toggle: %v", err, revertErr)})
-				return
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-	} else {
-		a.PM.StopSite(id)
+	site.Enabled = !site.Enabled
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	stored, err := a.PM.commitSiteChange(*site, false, func(candidate Site) (*Site, error) { return a.DB.setSiteEnabled(ctx, candidate) })
+	if err != nil {
+		siteMutationError(c, err)
+		return
 	}
-	c.JSON(http.StatusOK, gin.H{"enabled": newState})
+	c.JSON(http.StatusOK, gin.H{"enabled": stored.Enabled})
+}
+
+func siteMutationError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		c.JSON(http.StatusNotFound, gin.H{"error": "site not found"})
+	case errors.Is(err, errSitePathConflict):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, http.ErrServerClosed), errors.Is(err, context.DeadlineExceeded):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
 }
 
 // GET /api/sites/:id/diag

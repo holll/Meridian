@@ -1,89 +1,107 @@
 // Diagnostics page
-function renderDiag() {
+function renderDiag(view) {
   const page = document.getElementById('page-diagnostics');
   page.innerHTML = `
     <h1 class="section-title fade-up">故障诊断</h1>
     <p class="section-sub fade-up stagger-1">查看主回源、播放回源、上游证书和代理配置状态</p>
     <div class="diag-toolbar fade-up stagger-1">
-      <select class="form-select" id="diag-select">
-        <option value="">加载中...</option>
+      <label for="diag-select">站点</label>
+      <select class="form-select" id="diag-select" disabled>
+        <option value="">正在加载站点…</option>
       </select>
-      <button class="btn-scan" id="btn-scan">开始诊断</button>
+      <button type="button" class="btn-scan" id="btn-scan" disabled>开始诊断</button>
     </div>
-    <div class="diag-grid" id="diag-grid">
-      <div class="diag-card diag-card-wide fade-up stagger-2">
-        <div class="diag-empty">选择站点后开始诊断</div>
-      </div>
-    </div>
+    <p class="query-status" id="diag-status" role="status"></p>
+    <div class="diag-grid" id="diag-grid"></div>
   `;
 
-  loadDiagSites();
-  document.getElementById('btn-scan').onclick = runDiag;
+  const select = page.querySelector('#diag-select');
+  const button = page.querySelector('#btn-scan');
+  const status = page.querySelector('#diag-status');
+  const grid = page.querySelector('#diag-grid');
+  let seq = 0;
+
+  function reset() {
+    ++seq;
+    grid.replaceChildren();
+    status.textContent = select.value ? '开始诊断以查看所选站点的结果。' : '暂无可诊断站点。';
+    button.disabled = !select.value;
+    button.classList.remove('running');
+    button.textContent = '开始诊断';
+  }
+
+  select.addEventListener('change', reset);
+  API.listSites().then(sites => {
+    if (!view.isCurrent()) return;
+    select.replaceChildren(...(sites || []).map(site => new Option(site.name, site.id)));
+    if (!select.options.length) select.add(new Option('暂无站点', ''));
+    select.disabled = !select.value;
+    reset();
+  }).catch(error => {
+    if (!view.isCurrent()) return;
+    select.options[0].textContent = '加载站点失败';
+    status.textContent = '加载站点失败：' + error.message;
+  });
+
+  button.addEventListener('click', async () => {
+    if (!select.value || button.disabled) return;
+    const siteId = select.value;
+    const siteName = select.selectedOptions[0].textContent;
+    const request = ++seq;
+    const isCurrent = () => view.isCurrent() && request === seq;
+    button.disabled = true;
+    button.classList.add('running');
+    button.textContent = '诊断中…';
+    grid.replaceChildren();
+    status.textContent = `正在诊断 ${siteName}…`;
+    try {
+      const result = await API.diagSite(siteId);
+      if (!isCurrent()) return;
+      grid.innerHTML = renderDiagResult(result);
+      status.textContent = `${siteName} 的诊断已完成。`;
+    } catch (error) {
+      if (isCurrent()) status.textContent = `${siteName} 诊断失败：${error.message}`;
+    } finally {
+      if (isCurrent()) {
+        button.disabled = false;
+        button.classList.remove('running');
+        button.textContent = '开始诊断';
+      }
+    }
+  });
 }
 
-async function loadDiagSites() {
-  try {
-    const sites = await API.listSites();
-    const sel = document.getElementById('diag-select');
-    if (!sites || sites.length === 0) {
-      sel.innerHTML = '<option value="">暂无站点</option>';
-      return;
-    }
-    sel.innerHTML = sites.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
-  } catch (e) {
-    Toast.error('加载站点失败');
+function renderDiagResult(result) {
+  const upstreams = result.upstreams || {};
+  const primary = upstreams.primary || {};
+  const playback = upstreams.playback || {};
+  const headers = result.headers || {};
+  const proxy = result.proxy || {};
+
+  const notes = [
+    playbackNote(playback, primary),
+    primaryProbeNote(primary),
+    '健康表示上游可达性与探针结果，不是完整业务可用性证明。',
+    'TLS 展示的是上游站点证书，不是 Meridian 自己监听端口的证书。',
+  ].filter(Boolean);
+
+  const cards = [
+    renderDiagNotes(notes),
+    renderHealthCard('主回源健康', '主回源可达性与探针结果', primary, 'stagger-2'),
+    renderTLSCard('主回源 TLS', '主回源上游站点证书信息', primary, 'stagger-3'),
+  ];
+
+  if (playback.show_health) {
+    cards.push(renderHealthCard('播放回源健康', '播放、转码、直链上游的可达性与探针结果', playback, 'stagger-4'));
   }
-}
-
-async function runDiag() {
-  const siteId = document.getElementById('diag-select').value;
-  if (!siteId) {
-    Toast.error('请选择一个站点');
-    return;
+  if (playback.show_tls) {
+    cards.push(renderTLSCard('播放回源 TLS', '播放回源上游站点证书信息', playback, 'stagger-5'));
   }
 
-  const btn = document.getElementById('btn-scan');
-  btn.textContent = '诊断中...';
-  btn.classList.add('running');
+  cards.push(renderHeadersCard(headers, 'stagger-5'));
+  cards.push(renderProxyCard(proxy, 'stagger-6'));
 
-  try {
-    const result = await API.diagSite(siteId);
-    const upstreams = result.upstreams || {};
-    const primary = upstreams.primary || {};
-    const playback = upstreams.playback || {};
-    const headers = result.headers || {};
-    const proxy = result.proxy || {};
-
-    const notes = [
-      playbackNote(playback, primary),
-      primaryProbeNote(primary),
-      '健康表示上游可达性与探针结果，不是完整业务可用性证明。',
-      'TLS 展示的是上游站点证书，不是 Meridian 自己监听端口的证书。',
-    ].filter(Boolean);
-
-    const cards = [
-      renderDiagNotes(notes),
-      renderHealthCard('主回源健康', '主回源可达性与探针结果', primary, 'stagger-2'),
-      renderTLSCard('主回源 TLS', '主回源上游站点证书信息', primary, 'stagger-3'),
-    ];
-
-    if (playback.show_health) {
-      cards.push(renderHealthCard('播放回源健康', '播放、转码、直链上游的可达性与探针结果', playback, 'stagger-4'));
-    }
-    if (playback.show_tls) {
-      cards.push(renderTLSCard('播放回源 TLS', '播放回源上游站点证书信息', playback, 'stagger-5'));
-    }
-
-    cards.push(renderHeadersCard(headers, 'stagger-5'));
-    cards.push(renderProxyCard(proxy, 'stagger-6'));
-
-    document.getElementById('diag-grid').innerHTML = cards.filter(Boolean).join('');
-  } catch (e) {
-    Toast.error('诊断失败: ' + e.message);
-  } finally {
-    btn.classList.remove('running');
-    btn.textContent = '开始诊断';
-  }
+  return cards.filter(Boolean).join('');
 }
 
 function renderDiagNotes(notes) {

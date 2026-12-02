@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHandleRelayInstallCmd(t *testing.T) {
@@ -39,10 +40,13 @@ func TestHandleRelayInstallCmd(t *testing.T) {
 	t.Run("embeds panel URL, token and placeholder node name", func(t *testing.T) {
 		app := newTestApp(t)
 		app.RelayToken = "relay-secret"
-		router := setupTestRouter(app)
+		policy, err := newPanelOriginPolicy("panel.example.com", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		router := setupRouter(app, app.PM, nil, nil, &policy)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/relay/install-cmd", nil)
-		req.Host = "panel.example.com"
+		req := httptest.NewRequest(http.MethodGet, "http://panel.example.com/api/relay/install-cmd", nil)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, authRequest(req, createTestAdmin(t, app)))
 
@@ -71,14 +75,17 @@ func TestHandleRelayInstallCmd(t *testing.T) {
 		}
 	})
 
-	t.Run("honors X-Forwarded-Proto https", func(t *testing.T) {
+	t.Run("uses a validated management HTTPS origin", func(t *testing.T) {
 		app := newTestApp(t)
 		app.RelayToken = "relay-secret"
-		router := setupTestRouter(app)
+		policy, err := newPanelOriginPolicy("vps.example.com", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		router := setupRouter(app, app.PM, nil, nil, &policy)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/relay/install-cmd", nil)
-		req.Host = "vps.example.com"
-		req.Header.Set("X-Forwarded-Proto", "https")
+		req := httptest.NewRequest(http.MethodGet, "https://vps.example.com/api/relay/install-cmd", nil)
+		req.Header.Set("X-Forwarded-Proto", "http")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, authRequest(req, createTestAdmin(t, app)))
 
@@ -93,70 +100,35 @@ func TestHandleRelayInstallCmd(t *testing.T) {
 	})
 }
 
-func TestHandleRelayNodeUpdateSignalsNextHeartbeat(t *testing.T) {
+func TestHandleRelayNodeUpdateRequiresManualUpdate(t *testing.T) {
 	app := newTestApp(t)
 	app.RelayToken = "relay-secret"
 	router := setupTestRouter(app)
 	token := createTestAdmin(t, app)
 
-	// Panel endpoint requires JWT.
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/relay/nodes/update",
-		strings.NewReader(`{"name":"node1"}`)))
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated status = %d, want 401", w.Code)
-	}
-
-	// Missing name is rejected.
-	w = httptest.NewRecorder()
-	router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodPost, "/api/relay/nodes/update",
-		strings.NewReader(`{}`)), token))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("empty name status = %d, want 400", w.Code)
-	}
-
-	// Request an update for node1.
-	w = httptest.NewRecorder()
-	router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodPost, "/api/relay/nodes/update",
-		strings.NewReader(`{"name":"node1"}`)), token))
-	if w.Code != http.StatusOK {
-		t.Fatalf("request update status = %d body=%s", w.Code, w.Body.String())
-	}
-
-	heartbeat := func() map[string]interface{} {
-		req := httptest.NewRequest(http.MethodPost, "/api/relay/traffic",
-			strings.NewReader(`{"relay_name":"node1","timestamp":12345,"sites":[]}`))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer relay-secret")
+	for _, authorized := range []bool{false, true} {
 		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("heartbeat status = %d body=%s", w.Code, w.Body.String())
+		req := httptest.NewRequest(http.MethodPost, "/api/relay/nodes/update", strings.NewReader(`{"name":"node1"}`))
+		want := http.StatusUnauthorized
+		if authorized {
+			req = authRequest(req, token)
+			want = http.StatusConflict
 		}
-		return decodeBody(t, w)
+		router.ServeHTTP(w, req)
+		if w.Code != want || (authorized && mustStringValue(t, decodeBody(t, w), "status") != "manual_required") {
+			t.Fatalf("update status = %d body=%s", w.Code, w.Body.String())
+		}
 	}
-
-	// The node's next heartbeat carries the update flag; the signal is
-	// consumed, so the following heartbeat does not.
-	body := heartbeat()
-	if got, ok := body["update"].(bool); !ok || !got {
-		t.Fatalf("first heartbeat update = %#v, want true", body["update"])
-	}
-	body = heartbeat()
-	if got, ok := body["update"].(bool); !ok || got {
-		t.Fatalf("second heartbeat update = %#v, want false", body["update"])
-	}
-
-	// A different node is unaffected.
-	req := httptest.NewRequest(http.MethodPost, "/api/relay/traffic",
-		strings.NewReader(`{"relay_name":"node2","timestamp":12345,"sites":[]}`))
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/relay/traffic", strings.NewReader(`{"relay_name":"node1","timestamp":12345,"sites":[]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer relay-secret")
-	w = httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-	body = decodeBody(t, w)
-	if got, ok := body["update"].(bool); !ok || got {
-		t.Fatalf("other node update = %#v, want false", body["update"])
+	if w.Code != http.StatusOK {
+		t.Fatalf("heartbeat status = %d body=%s", w.Code, w.Body.String())
+	}
+	if body := decodeBody(t, w); body["update"] != nil || !mustBoolValue(t, body, "ok") {
+		t.Fatalf("heartbeat body = %v", body)
 	}
 }
 
@@ -221,5 +193,61 @@ func TestHandleRelayNodesReturnsEmptyList(t *testing.T) {
 	}
 	if len(nodes) != 0 {
 		t.Fatalf("nodes = %#v, want empty", nodes)
+	}
+}
+
+func TestRelayTrafficBatchAcknowledgementIsIdempotent(t *testing.T) {
+	app := newTestApp(t)
+	app.RelayToken = "relay-secret"
+	router := setupTestRouter(app)
+	site, err := app.DB.CreateSite("traffic", "/traffic", "http://emby.example.test", "", "direct", "[]", "infuse", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.DB.RegisterRelayNode("node", "", "", "test", 0); err != nil {
+		t.Fatal(err)
+	}
+	const epoch = "AAAAAAAAAAAAAAAAAAAAAAAAAA"
+	post := func(withBatch bool, seq int, bytesIn, bytesOut int64) {
+		t.Helper()
+		payload := relayTrafficRequest{RelayName: "node", Timestamp: time.Now().Unix(), Sites: []RelayTrafficSite{{SiteID: site.ID, BytesIn: bytesIn, BytesOut: bytesOut}}}
+		if withBatch {
+			payload.Epoch, payload.Sequence = epoch, int64(seq)
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/relay/traffic", strings.NewReader(string(data)))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer relay-secret")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if withBatch {
+			body := decodeBody(t, w)
+			if body["ok"] != true || body["epoch"] != epoch || body["sequence"] != float64(seq) {
+				t.Fatalf("acknowledgement: %+v", body)
+			}
+		}
+	}
+	post(true, 1, 30, 20)
+	post(true, 1, 30, 20)
+	post(true, 2, 1, 4)
+	post(true, 1, 30, 20)
+	post(false, 0, 1, 1) // older Relay payloads are still accepted
+	usage, err := app.DB.GetSite(site.ID)
+	if err != nil || usage.TrafficUsed != 57 {
+		t.Fatalf("site usage=%+v err=%v", usage, err)
+	}
+	nodes, err := app.DB.GetRelayNodes()
+	if err != nil || len(nodes) != 1 || nodes[0].TrafficIn != 32 || nodes[0].TrafficOut != 25 || nodes[0].LastSeen == 0 {
+		t.Fatalf("relay totals: %+v err=%v", nodes, err)
+	}
+	var in, out int64
+	if err := app.DB.DB.QueryRow("SELECT SUM(bytes_in), SUM(bytes_out) FROM traffic_logs WHERE site_id = ?", site.ID).Scan(&in, &out); err != nil || in != 32 || out != 25 {
+		t.Fatalf("traffic rows=%d/%d err=%v", in, out, err)
 	}
 }

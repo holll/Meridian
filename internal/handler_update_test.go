@@ -1,7 +1,7 @@
 package internal
 
 import (
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,25 +9,46 @@ import (
 	"meridian/internal/selfupdate"
 )
 
-func TestHandleUpdateCheckWithoutUpdater(t *testing.T) {
+func TestHandleUpdateCheck(t *testing.T) {
 	app := newTestApp(t)
-	app.Version = "v2.6.0" // Updater stays nil
-	router := setupTestRouter(app)
-
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodGet, "/api/admin/update/check", nil), createTestAdmin(t, app)))
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
-	}
-	body := decodeBody(t, w)
-	if got := mustStringValue(t, body, "current"); got != "v2.6.0" {
-		t.Fatalf("current = %q, want v2.6.0", got)
-	}
-	if got := mustStringValue(t, body, "latest"); got != "" {
-		t.Fatalf("latest = %q, want empty without updater", got)
-	}
-	if got := mustBoolValue(t, body, "update_available"); got {
-		t.Fatal("update_available must be false without updater")
+	app.Releases = selfupdate.New()
+	token := createTestAdmin(t, app)
+	for _, tc := range []struct {
+		name, current, latest string
+		metadataCode, apiCode int
+		update, comparable    bool
+	}{
+		{"newer", "v2.10.0", "v2.11.0", 200, 200, true, true},
+		{"old release", "v2.10.0", "v2.9.9", 200, 200, false, true},
+		{"same", "v2.10.0", "v2.10.0", 200, 200, false, true},
+		{"development build", "dev", "v2.11.0", 200, 200, false, false},
+		{"GitHub failure", "v2.10.0", "", 503, 502, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app.Version = tc.current
+			github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.metadataCode)
+				fmt.Fprintf(w, `{"tag_name":%q}`, tc.latest)
+			}))
+			t.Cleanup(github.Close)
+			app.Releases.GitHubAPI = github.URL
+			router := setupTestRouter(app)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodGet, "/api/admin/update/check", nil), token))
+			if w.Code != tc.apiCode {
+				t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+			}
+			body := decodeBody(t, w)
+			if mustBoolValue(t, body, "available") || mustBoolValue(t, body, "update_available") != tc.update || mustStringValue(t, body, "status") != "manual_required" {
+				t.Fatalf("response = %v", body)
+			}
+			if tc.apiCode == http.StatusOK && mustBoolValue(t, body, "comparable") != tc.comparable {
+				t.Fatalf("unexpected version comparability: %v", body)
+			}
+			if tc.apiCode != http.StatusOK && mustStringValue(t, body, "error") == "" {
+				t.Fatal("missing upstream error message")
+			}
+		})
 	}
 }
 
@@ -35,32 +56,11 @@ func TestHandleUpdateStart(t *testing.T) {
 	app := newTestApp(t)
 	router := setupTestRouter(app)
 	token := createTestAdmin(t, app)
-
-	// Without an updater the endpoint is unavailable.
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodPost, "/api/admin/update", nil), token))
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("no updater status = %d, want 503", w.Code)
+	if w.Code != http.StatusConflict || mustStringValue(t, decodeBody(t, w), "status") != "manual_required" {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
 	}
-
-	// With an updater the update is accepted. The background goroutine must
-	// never touch the network in tests: a successful download would swap the
-	// test binary for the real meridian binary and exec it (this actually
-	// happened in CI). Point its HTTP client at a transport that always fails.
-	app.Updater = selfupdate.New("meridian-")
-	app.Updater.HTTPClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return nil, errors.New("network disabled in tests")
-		}),
-	}
-	router = setupTestRouter(app) // rebuild: handlers capture app fields
-	w = httptest.NewRecorder()
-	router.ServeHTTP(w, authRequest(httptest.NewRequest(http.MethodPost, "/api/admin/update", nil), token))
-	if w.Code != http.StatusOK {
-		t.Fatalf("with updater status = %d body=%s", w.Code, w.Body.String())
-	}
-
-	// Unauthenticated requests are rejected.
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/admin/update/check", nil))
 	if w.Code != http.StatusUnauthorized {
@@ -84,7 +84,6 @@ func TestHandleAdminSettings(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/admin/settings", nil)
-	req.Host = "panel.example.com"
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, authRequest(req, token))
 	if w.Code != http.StatusOK {
@@ -94,8 +93,8 @@ func TestHandleAdminSettings(t *testing.T) {
 	if got := mustStringValue(t, body, "version"); got != "v2.6.0" {
 		t.Fatalf("version = %q, want v2.6.0", got)
 	}
-	if got := mustStringValue(t, body, "panel_url"); got != "http://panel.example.com" {
-		t.Fatalf("panel_url = %q, want http://panel.example.com", got)
+	if got := mustStringValue(t, body, "panel_url"); got != "http://example.com" {
+		t.Fatalf("panel_url = %q, want http://example.com", got)
 	}
 	if got := mustStringValue(t, body, "route_prefix"); got != "/s" {
 		t.Fatalf("route_prefix = %q, want /s", got)

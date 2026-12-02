@@ -9,8 +9,12 @@
   const setupTokenInputEl = document.getElementById('inp-setup-token');
   let dashboardRefreshTimer = null;
   let appBootstrapped = false;
-  let modalBackdropClosable = false;
-  let modalPreviousFocus = null;
+  const modalEl = document.getElementById('modal');
+  const modalClose = document.getElementById('modal-close');
+  const modalBody = document.getElementById('modal-body');
+  const modalFooter = document.getElementById('modal-footer');
+  const modalFeedback = document.getElementById('modal-feedback');
+  let activeModal = null;
   let authStatus = {
     needs_setup: false,
     mode: 'single_admin',
@@ -18,41 +22,94 @@
     setup_token_required: false,
   };
 
-  window.openModal = function(options) {
-    modalBackdropClosable = !!(options && options.closeOnBackdrop);
-    modalPreviousFocus = document.activeElement;
-    const overlay = document.getElementById('modal-overlay');
-    document.getElementById('modal-body').scrollTop = 0;
-    overlay.classList.add('active');
-    overlay.setAttribute('aria-hidden', 'false');
-    document.body.classList.add('modal-open');
+  function syncDialogScroll() {
+    document.body.classList.toggle('modal-open', modalEl.open || sidebarEl.open);
+  }
+
+  function listenForDismiss(dialog, close, canLightDismiss) {
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      close();
+    });
+    let startedOnBackdrop = false;
+    const outside = event => {
+      const rect = dialog.getBoundingClientRect();
+      return event.target === dialog && (event.clientX < rect.left || event.clientX >= rect.right ||
+        event.clientY < rect.top || event.clientY >= rect.bottom);
+    };
+    dialog.addEventListener('pointerdown', event => { startedOnBackdrop = outside(event); });
+    dialog.addEventListener('click', event => {
+      if (startedOnBackdrop && outside(event) && canLightDismiss()) close();
+      startedOnBackdrop = false;
+    });
+  }
+
+  window.openModal = function({title, body = '', footer = '', initialFocus, invoker, closeOnBackdrop = false}) {
+    if (!invoker) invoker = activeModal?.invoker || document.activeElement;
+    // Every open replaces all three regions, even when the first view is loading.
+    document.getElementById('modal-title').textContent = title;
+    modalBody.innerHTML = body;
+    modalFooter.innerHTML = footer;
+    modalFeedback.textContent = '';
+    const instance = {
+      invoker, closeOnBackdrop,
+      isCurrent: () => activeModal === instance && modalEl.open,
+      close: () => { if (instance.isCurrent()) closeModal(); },
+      setContent(nextBody, nextFooter = '') {
+        if (!instance.isCurrent()) return;
+        const restoreCloseFocus = modalBody.contains(document.activeElement) || modalFooter.contains(document.activeElement);
+        modalBody.innerHTML = nextBody;
+        modalFooter.innerHTML = nextFooter;
+        modalBody.scrollTop = 0;
+        modalFeedback.textContent = '';
+        if (restoreCloseFocus) modalClose.focus();
+      },
+      setFeedback(message) {
+        if (instance.isCurrent()) modalFeedback.textContent = message;
+      },
+    };
+    activeModal = instance;
+    const focusTarget = (initialFocus && modalEl.querySelector(initialFocus)) || modalClose;
+    modalClose.removeAttribute('autofocus');
+    focusTarget.setAttribute('autofocus', '');
+    if (!modalEl.open) modalEl.showModal();
+    else focusTarget.focus();
+    modalBody.scrollTop = 0;
+    syncDialogScroll();
+    return instance;
   };
 
   window.closeModal = function() {
-    modalBackdropClosable = false;
-    const overlay = document.getElementById('modal-overlay');
-    overlay.classList.remove('active');
-    overlay.setAttribute('aria-hidden', 'true');
-    document.body.classList.remove('modal-open');
-    if (modalPreviousFocus && modalPreviousFocus.isConnected) modalPreviousFocus.focus();
-    modalPreviousFocus = null;
+    if (!activeModal) return;
+    const invoker = activeModal.invoker;
+    activeModal = null;
+    modalEl.close();
+    modalBody.replaceChildren();
+    modalFooter.replaceChildren();
+    modalFeedback.textContent = '';
+    syncDialogScroll();
+    if (invoker?.isConnected && invoker.getClientRects().length) {
+      invoker.focus();
+    } else if (invoker === avatarBtn || invoker === sidebarButton) {
+      (mobileLayout.matches ? sidebarButton : avatarBtn).focus();
+    } else {
+      const heading = document.querySelector('.page.active h1');
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.focus();
+      }
+    }
   };
 
-  document.getElementById('modal-overlay').addEventListener('click', function(e) {
-    if (e.target === this && modalBackdropClosable) closeModal();
-  });
-
-  document.getElementById('modal-close').addEventListener('click', closeModal);
-
-  document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape' && document.getElementById('modal-overlay').classList.contains('active')) closeModal();
-  });
+  listenForDismiss(modalEl, closeModal, () => activeModal?.closeOnBackdrop);
+  modalClose.addEventListener('click', closeModal);
 
   async function checkAuth() {
     try {
       const res = await API.checkSetup();
       authStatus = Object.assign({}, authStatus, res || {});
       window.ROUTE_PREFIX = res.route_prefix || '';
+      window.MEDIA_ORIGIN = res.media_origin || '';
       if (API.token) {
         enterApp();
         return;
@@ -125,7 +182,6 @@
     stopDashboardRefresh();
     if (typeof stopDashSSE === 'function') stopDashSSE();
     if (typeof stopRelayRefresh === 'function') stopRelayRefresh();
-    if (typeof stopAccessLogRefresh === 'function') stopAccessLogRefresh();
   }
 
   document.getElementById('loginForm').addEventListener('submit', async function(e) {
@@ -210,38 +266,51 @@
     startDashboardRefresh();
   }
 
-  // Mobile sidebar (drawer) — opened from the "more" tab in the bottom bar
+  // Native modal drawer keeps its links out of the closed page's tab order.
   const sidebarEl = document.getElementById('sidebar');
-  const sidebarOverlayEl = document.getElementById('sidebar-overlay');
+  const sidebarButton = document.getElementById('btn-sidebar-open');
+  const mobileLayout = window.matchMedia('(max-width: 768px)');
 
   function openSidebar() {
-    sidebarEl.classList.add('open');
-    sidebarOverlayEl.classList.add('active');
-    sidebarOverlayEl.setAttribute('aria-hidden', 'false');
+    if (sidebarEl.open) return;
+    sidebarButton.setAttribute('aria-expanded', 'true');
+    sidebarEl.showModal();
+    syncDialogScroll();
   }
 
   function closeSidebar() {
-    sidebarEl.classList.remove('open');
-    sidebarOverlayEl.classList.remove('active');
-    sidebarOverlayEl.setAttribute('aria-hidden', 'true');
+    if (!sidebarEl.open) return;
+    sidebarEl.close();
+    sidebarButton.setAttribute('aria-expanded', 'false');
+    syncDialogScroll();
+    (mobileLayout.matches ? sidebarButton : document.getElementById('avatar-btn')).focus();
   }
 
-  document.getElementById('btn-sidebar-open').addEventListener('click', openSidebar);
+  sidebarButton.addEventListener('click', openSidebar);
   document.getElementById('btn-sidebar-close').addEventListener('click', closeSidebar);
-  sidebarOverlayEl.addEventListener('click', closeSidebar);
+  listenForDismiss(sidebarEl, closeSidebar, () => true);
+  mobileLayout.addEventListener('change', () => { if (!mobileLayout.matches) closeSidebar(); });
   document.querySelectorAll('.sidebar-link[data-page]').forEach(link => {
     link.addEventListener('click', closeSidebar);
+  });
+  window.addEventListener('hashchange', () => {
+    closeSidebar();
+    closeModal();
+    toggleAvatarMenu(false);
   });
 
   function logout() {
     if (!confirm('确认退出登录？')) return;
     teardownAppRuntime();
     closeSidebar();
+    closeModal();
+    Router.deactivate();
     API.logout();
     loginEl.classList.remove('hidden');
     shellEl.classList.remove('active');
     showLoginMode();
     document.getElementById('inp-password').value = '';
+    document.getElementById('inp-username').focus();
     Toast.info('已退出登录');
   }
 
@@ -249,26 +318,37 @@
   const avatarBtn = document.getElementById('avatar-btn');
   const avatarMenu = document.getElementById('avatar-menu');
   function toggleAvatarMenu(open) {
+    if (!open && avatarMenu.contains(document.activeElement)) avatarBtn.focus();
+    avatarMenu.hidden = !open;
     avatarMenu.classList.toggle('open', open);
-    avatarMenu.setAttribute('aria-hidden', open ? 'false' : 'true');
+    avatarBtn.setAttribute('aria-expanded', String(open));
   }
-  avatarBtn.addEventListener('click', function(e) {
-    e.stopPropagation();
-    toggleAvatarMenu(!avatarMenu.classList.contains('open'));
+  avatarBtn.addEventListener('click', () => toggleAvatarMenu(avatarMenu.hidden));
+  document.addEventListener('click', event => {
+    if (!event.target.closest('.avatar-menu-wrap')) toggleAvatarMenu(false);
   });
-  document.addEventListener('click', function() { toggleAvatarMenu(false); });
-  avatarMenu.addEventListener('click', function(e) { e.stopPropagation(); });
-  document.getElementById('menu-settings').addEventListener('click', function() {
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !avatarMenu.hidden) toggleAvatarMenu(false);
+  });
+  document.getElementById('menu-settings').addEventListener('click', () => {
     toggleAvatarMenu(false);
-    showSettingsModal();
+    showSettingsModal(avatarBtn);
   });
-  document.getElementById('menu-about').addEventListener('click', function() {
+  document.getElementById('menu-about').addEventListener('click', () => {
     toggleAvatarMenu(false);
-    showAboutModal();
+    showAboutModal(avatarBtn);
   });
-  document.getElementById('menu-logout').addEventListener('click', function() {
+  document.getElementById('menu-logout').addEventListener('click', () => {
     toggleAvatarMenu(false);
     logout();
+  });
+  document.getElementById('btn-sidebar-settings').addEventListener('click', () => {
+    closeSidebar();
+    showSettingsModal(sidebarButton);
+  });
+  document.getElementById('btn-sidebar-about').addEventListener('click', () => {
+    closeSidebar();
+    showAboutModal(sidebarButton);
   });
   document.getElementById('btn-sidebar-logout').addEventListener('click', logout);
 
@@ -276,20 +356,22 @@
 })();
 
 // showSettingsModal displays panel information and a password change form.
-async function showSettingsModal() {
-  document.getElementById('modal-title').textContent = '设置';
-  document.getElementById('modal-body').innerHTML = '<div class="relay-loading">加载中...</div>';
-  openModal({ closeOnBackdrop: true });
-
+async function showSettingsModal(invoker) {
+  const modal = openModal({
+    title: '设置', invoker, closeOnBackdrop: true,
+    body: '<div class="relay-loading" role="status">正在加载设置…</div>',
+  });
   let info;
   try {
     info = await API.getAdminSettings();
   } catch (e) {
-    document.getElementById('modal-body').innerHTML = '<p style="color:var(--red)">加载设置失败：' + esc(e.message) + '</p>';
+    modal.setContent('');
+    modal.setFeedback('加载设置失败：' + e.message);
     return;
   }
+  if (!modal.isCurrent()) return;
 
-  document.getElementById('modal-body').innerHTML = `
+  modal.setContent(`
     <div style="font-size:.85rem;margin-bottom:18px">
       <div class="settings-row"><span>面板版本</span><b>${esc(info.version || '—')}</b></div>
       <div class="settings-row"><span>面板地址</span><span class="mono">${esc(info.panel_url || '—')}</span></div>
@@ -298,120 +380,118 @@ async function showSettingsModal() {
       <div class="settings-row"><span>GeoLite</span><span>${info.geolite_enabled ? '已启用' : '未启用'}</span></div>
     </div>
     <div class="avatar-menu-sep" style="margin:10px 0"></div>
-    <div class="form-group">
-      <label>当前密码</label>
-      <input type="password" class="form-input" id="pw-old" autocomplete="current-password">
-    </div>
-    <div class="form-group">
-      <label>新密码（8–72 位）</label>
-      <input type="password" class="form-input" id="pw-new" autocomplete="new-password">
-    </div>
-    <div class="form-group">
-      <label>确认新密码</label>
-      <input type="password" class="form-input" id="pw-confirm" autocomplete="new-password">
-    </div>`;
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="pw-cancel">取消</button>
-    <button class="btn-modal primary" id="pw-submit">修改密码</button>`;
-  document.getElementById('pw-cancel').addEventListener('click', closeModal);
-  document.getElementById('pw-submit').addEventListener('click', async () => {
+    <form id="password-form">
+      <div class="form-group">
+        <label for="pw-old">当前密码</label>
+        <input type="password" class="form-input" id="pw-old" autocomplete="current-password" required>
+      </div>
+      <div class="form-group">
+        <label for="pw-new">新密码（8–72 字节）</label>
+        <input type="password" class="form-input" id="pw-new" autocomplete="new-password" required>
+      </div>
+      <div class="form-group">
+        <label for="pw-confirm">确认新密码</label>
+        <input type="password" class="form-input" id="pw-confirm" autocomplete="new-password" required>
+      </div>
+    </form>`, `
+    <button type="button" class="btn-modal secondary" id="pw-cancel">取消</button>
+    <button type="submit" class="btn-modal primary" id="pw-submit" form="password-form">修改密码</button>`);
+  const submit = document.getElementById('pw-submit');
+  document.getElementById('pw-cancel').addEventListener('click', modal.close);
+  document.getElementById('password-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!modal.isCurrent() || submit.disabled) return;
     const oldPw = document.getElementById('pw-old').value;
     const newPw = document.getElementById('pw-new').value;
-    const confirmPw = document.getElementById('pw-confirm').value;
-    if (!oldPw || !newPw) { Toast.error('请填写完整密码'); return; }
-    if (newPw !== confirmPw) { Toast.error('两次输入的新密码不一致'); return; }
+    const confirmInput = document.getElementById('pw-confirm');
+    if (newPw !== confirmInput.value) {
+      modal.setFeedback('两次输入的新密码不一致');
+      confirmInput.focus();
+      return;
+    }
+    modal.setFeedback('');
+    const token = API.token;
+    submit.disabled = true;
+    submit.textContent = '正在修改…';
     try {
       await API.changePassword(oldPw, newPw);
-      closeModal();
-      Toast.success('密码已修改，请重新登录');
-      API.logout();
-      window.location.reload();
+      // The server invalidates this session whether or not the dialog is still open.
+      if (API.token === token) {
+        API.logout();
+        window.location.reload();
+      }
     } catch (e) {
-      Toast.error(e.message);
+      modal.setFeedback(e.message);
+    } finally {
+      if (modal.isCurrent()) {
+        submit.disabled = false;
+        submit.textContent = '修改密码';
+      }
     }
   });
 }
 
-// confirmPanelUpdate asks for confirmation before triggering the self-update.
-window.confirmPanelUpdate = function() {
-  document.getElementById('modal-title').textContent = '更新面板';
-  document.getElementById('modal-body').innerHTML = `
-    <p>将下载最新版本并自动重启面板，期间面板短暂不可用（数秒）。</p>
-    <p style="color:var(--white-38);font-size:.85rem;margin-top:8px">更新失败会自动回滚到旧版本。</p>`;
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="update-cancel">取消</button>
-    <button class="btn-modal primary" id="update-confirm">立即更新</button>`;
-  document.getElementById('update-cancel').addEventListener('click', closeModal);
-  document.getElementById('update-confirm').addEventListener('click', async () => {
-    try {
-      await API.updatePanel();
-      closeModal();
-      Toast.success('更新已开始，面板即将自动重启');
-    } catch (e) {
-      Toast.error('更新失败：' + e.message);
-    }
+// About checks release metadata; installing an update always requires the host administrator.
+function showAboutModal(invoker) {
+  const modal = openModal({
+    title: '关于', invoker, closeOnBackdrop: true,
+    body: `<div class="about-summary">
+      <h4>Meridian</h4>
+      <div id="about-version" class="about-version" role="status"></div>
+      <details id="about-manual-update" class="about-manual-update">
+        <summary>如何手动更新</summary>
+        <p>Linux：在面板主机上以管理员身份运行：</p>
+        <code>bash &lt;(curl -fsSL https://raw.githubusercontent.com/holll/Meridian/master/install.sh) update</code>
+        <p>Windows：停止当前进程，从 <a href="https://github.com/holll/Meridian/releases" target="_blank" rel="noopener">GitHub Releases</a> 下载对应版本，替换程序后重新启动。</p>
+      </details>
+      <div id="about-repo"></div>
+      <a href="https://github.com/holll/Meridian" target="_blank" rel="noopener" class="about-link">GitHub 仓库</a>
+    </div>`,
+    footer: `<button type="button" class="btn-modal secondary" id="about-close">关闭</button>
+             <button type="button" class="btn-modal primary" id="about-check">检查更新</button>`,
   });
-  openModal({ closeOnBackdrop: true });
-};
+  document.getElementById('about-close').addEventListener('click', modal.close);
+  const repoEl = document.getElementById('about-repo');
+  const versionEl = document.getElementById('about-version');
+  const manualEl = document.getElementById('about-manual-update');
+  const check = document.getElementById('about-check');
 
-// showAboutModal displays GitHub repository status first, then checks for
-// updates asynchronously (version area shows "检查更新中" meanwhile).
-async function showAboutModal() {
-  document.getElementById('modal-title').textContent = '关于';
-  document.getElementById('modal-body').innerHTML = '<div class="relay-loading">加载中...</div>';
-  openModal({ closeOnBackdrop: true });
-
-  // 1. Repository metadata (fast, static).
-  let repo = null;
-  try {
-    const info = await API.getRepoInfo();
-    if (info && !info.error) repo = info;
-  } catch (e) { /* degrade to version-only display */ }
-
-  const stats = repo
-    ? `<div class="about-stats">
-         <div class="about-stat"><b>${repo.stars || 0}</b><span>Star</span></div>
-         <div class="about-stat"><b>${repo.forks || 0}</b><span>Fork</span></div>
-         <div class="about-stat"><b>${repo.open_issues || 0}</b><span>Issues</span></div>
-         <div class="about-stat"><b>${esc(repo.license || '—')}</b><span>License</span></div>
-       </div>
-       ${repo.description ? `<div style="color:var(--white-60);font-size:.82rem;margin-top:12px;text-align:center">${esc(repo.description)}</div>` : ''}
-       <a href="${esc(repo.html_url)}" target="_blank" rel="noopener" class="about-link">${esc(repo.html_url)}</a>`
-    : '<div style="color:var(--white-38);font-size:.82rem;margin-top:12px">无法获取仓库信息</div>';
-
-  document.getElementById('modal-body').innerHTML = `
-    <div style="text-align:center;padding:8px 0 16px">
-      <div style="font-size:1.05rem;font-weight:600">Meridian</div>
-      <div id="about-version" style="color:var(--white-38);font-size:.85rem;margin-top:4px">检查更新中...</div>
-      ${stats}
-    </div>`;
-  document.getElementById('modal-footer').innerHTML = `
-    <button class="btn-modal secondary" id="about-close">关闭</button>`;
-  document.getElementById('about-close').addEventListener('click', closeModal);
-
-  // 2. Update check, filled in asynchronously when it returns.
-  API.updateCheck().then(res => {
-    const verEl = document.getElementById('about-version');
-    if (!verEl) return; // dialog already closed
-    const current = res.current || '—';
-    const latest = res.latest || '';
-    let html = `版本 ${esc(current)}`;
-    if (latest && latest !== current) {
-      html += `<span style="margin-left:8px">最新 <b style="color:var(--green)">${esc(latest)}</b></span>
-               <button class="btn-modal primary" id="about-update" style="margin-left:10px;padding:5px 14px;font-size:.78rem;vertical-align:middle">立即更新</button>`;
-    } else if (latest) {
-      html += `<span style="margin-left:8px">已是最新版本</span>`;
+  async function checkRelease() {
+    if (!modal.isCurrent() || check.disabled) return;
+    check.disabled = true;
+    versionEl.textContent = '正在检查更新…';
+    try {
+      const res = await API.updateCheck();
+      if (!modal.isCurrent()) return;
+      let message = `当前版本 ${res.current || '—'}。`;
+      if (res.update_available && res.latest) message += `有新版本 ${res.latest}。`;
+      else if (res.comparable !== false && res.latest && res.latest === res.current) message += '没有更高版本。';
+      else if (res.latest) message += `最新发布版本 ${res.latest}。`;
+      message += res.reason || '不支持从面板在线安装更新，请在主机上手动操作。';
+      versionEl.textContent = message;
+      if (res.update_available) manualEl.open = true;
+    } catch (e) {
+      if (modal.isCurrent()) versionEl.textContent = '检查更新失败：' + e.message;
+    } finally {
+      if (modal.isCurrent()) check.disabled = false;
     }
-    verEl.innerHTML = html;
-    const btn = document.getElementById('about-update');
-    if (btn) {
-      btn.addEventListener('click', () => {
-        closeModal();
-        confirmPanelUpdate();
-      });
+  }
+
+  check.addEventListener('click', checkRelease);
+  checkRelease();
+  API.getRepoInfo().then(repo => {
+    if (!modal.isCurrent()) return;
+    if (repo.error) {
+      repoEl.textContent = repo.error;
+      return;
     }
+    repoEl.innerHTML = `<div class="about-stats">
+      <div class="about-stat"><b>${Number(repo.stars) || 0}</b><span>Star</span></div>
+      <div class="about-stat"><b>${Number(repo.forks) || 0}</b><span>Fork</span></div>
+      <div class="about-stat"><b>${Number(repo.open_issues) || 0}</b><span>Issues</span></div>
+      <div class="about-stat"><b>${esc(repo.license || '—')}</b><span>License</span></div>
+    </div>${repo.description ? `<p class="about-version">${esc(repo.description)}</p>` : ''}`;
   }).catch(() => {
-    const verEl = document.getElementById('about-version');
-    if (verEl) verEl.textContent = '检查更新失败';
+    if (modal.isCurrent()) repoEl.textContent = '无法获取仓库信息';
   });
 }

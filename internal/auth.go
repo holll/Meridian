@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,17 +39,32 @@ func ResolveJWTSecret(value string) ([]byte, bool, error) {
 	return secret, true, nil
 }
 
-func GenerateToken(userID int64, username string) (string, error) {
-	header := jwtHeaderEncoded
-	payload, err := json.Marshal(struct {
-		Sub  int64  `json:"sub"`
-		Name string `json:"name"`
-		Exp  int64  `json:"exp"`
-	}{
-		Sub:  userID,
-		Name: username,
-		Exp:  time.Now().Add(72 * time.Hour).Unix(),
+type panelTokenClaims struct {
+	Sub        int64  `json:"sub"`
+	Name       string `json:"name"`
+	Exp        int64  `json:"exp"`
+	Credential string `json:"credential"`
+}
+
+// credentialTag binds a token to the persisted, salted password hash without
+// exposing that hash. A password change (including CLI reset) changes the tag
+// under the same JWT signing key and the revocation survives process restarts.
+func credentialTag(userID int64, passwordHash string) string {
+	return hmacSHA256("meridian:panel-credential:v1:"+strconv.FormatInt(userID, 10)+":"+passwordHash, JWTSecret)
+}
+
+func generatePanelToken(userID int64, username, passwordHash string) (string, error) {
+	return signPanelToken(panelTokenClaims{
+		Sub:        userID,
+		Name:       username,
+		Exp:        time.Now().Add(72 * time.Hour).Unix(),
+		Credential: credentialTag(userID, passwordHash),
 	})
+}
+
+func signPanelToken(claims panelTokenClaims) (string, error) {
+	header := jwtHeaderEncoded
+	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", err
 	}
@@ -57,34 +73,34 @@ func GenerateToken(userID int64, username string) (string, error) {
 	return header + "." + payloadEnc + "." + sig, nil
 }
 
-func ValidateToken(token string) (int64, string, error) {
+// validatePanelToken verifies the outer signature before any account lookup.
+func validatePanelToken(token string) (panelTokenClaims, error) {
+	var claims panelTokenClaims
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return 0, "", fmt.Errorf("invalid token")
+		return claims, fmt.Errorf("invalid token")
 	}
 	if parts[0] != jwtHeaderEncoded {
-		return 0, "", fmt.Errorf("invalid token header")
+		return claims, fmt.Errorf("invalid token header")
 	}
 	expectedSig := hmacSHA256(parts[0]+"."+parts[1], JWTSecret)
 	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {
-		return 0, "", fmt.Errorf("invalid signature")
+		return claims, fmt.Errorf("invalid signature")
 	}
 	payload, err := base64urlDecode(parts[1])
 	if err != nil {
-		return 0, "", err
-	}
-	var claims struct {
-		Sub  int64  `json:"sub"`
-		Name string `json:"name"`
-		Exp  int64  `json:"exp"`
+		return claims, err
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return 0, "", err
+		return claims, err
 	}
-	if time.Now().Unix() > claims.Exp {
-		return 0, "", fmt.Errorf("token expired")
+	if claims.Sub <= 0 || claims.Credential == "" {
+		return claims, fmt.Errorf("token is missing credential binding")
 	}
-	return claims.Sub, claims.Name, nil
+	if time.Now().Unix() >= claims.Exp {
+		return claims, fmt.Errorf("token expired")
+	}
+	return claims, nil
 }
 
 var jwtHeaderEncoded = base64url([]byte(`{"alg":"HS256","typ":"JWT"}`))

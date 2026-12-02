@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestTLSIssuerNameFallsBackSafely(t *testing.T) {
@@ -46,9 +45,11 @@ func TestDiagnoseSiteUsesRootSystemInfoProbe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSite: %v", err)
 	}
-	inst := &ProxyInstance{Site: *site, startedAt: time.Now().Add(-3 * time.Second)}
+	if err := app.PM.StartSite(*site); err != nil {
+		t.Fatalf("StartSite: %v", err)
+	}
+	inst := app.PM.proxies[site.ID]
 	inst.reqCount.Store(7)
-	app.PM.proxies[site.ID] = inst
 
 	result := diagnoseSite(site, app.PM)
 	if result.Health.Status != "online" {

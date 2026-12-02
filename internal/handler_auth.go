@@ -48,7 +48,12 @@ func (a *App) handleSetup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "unable to create admin user"})
 		return
 	}
-	token, err := GenerateToken(id, req.Username)
+	identity, err := a.DB.verifyPanelLogin(c.Request.Context(), req.Username, req.Password)
+	if err != nil || identity.id != id {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "authentication unavailable"})
+		return
+	}
+	token, err := generatePanelToken(id, req.Username, identity.passwordHash)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -80,7 +85,7 @@ func (a *App) handleLogin(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": errInvalidCredentials.Error()})
 		return
 	}
-	id, err := a.DB.VerifyUser(username, req.Password)
+	identity, err := a.DB.verifyPanelLogin(c.Request.Context(), username, req.Password)
 	if err != nil {
 		a.limiter().recordFailure(client, time.Now())
 		if errors.Is(err, errInvalidCredentials) {
@@ -91,7 +96,7 @@ func (a *App) handleLogin(c *gin.Context) {
 		return
 	}
 	a.limiter().reset(client)
-	token, err := GenerateToken(id, username)
+	token, err := generatePanelToken(identity.id, username, identity.passwordHash)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -111,15 +116,23 @@ func (a *App) handleChangePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
 		return
 	}
-	if _, err := a.DB.VerifyUser("admin", req.OldPassword); err != nil {
+	value, _ := c.Get(panelIdentityKey)
+	identity, authenticated := value.(panelIdentity)
+	if !authenticated {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired or invalid"})
+		return
+	}
+	switch err := a.DB.changePanelPassword(c.Request.Context(), identity, req.OldPassword, req.NewPassword); {
+	case errors.Is(err, errInvalidCredentials):
 		c.JSON(http.StatusBadRequest, gin.H{"error": "当前密码错误"})
-		return
-	}
-	if err := a.DB.ResetAdminPassword(req.NewPassword); err != nil {
+	case errors.Is(err, errInvalidAdminPassword):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+	case err != nil:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "unable to change password"})
+	default:
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, gin.H{"ok": true})
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 // GET /api/auth/check
@@ -137,5 +150,6 @@ func (a *App) handleAuthCheck(c *gin.Context) {
 		"jwt_secret_ephemeral": JWTSecretEphemeral,
 		"setup_token_required": needsSetup && a.SetupToken != "",
 		"route_prefix":         a.RoutePrefix,
+		"media_origin":         c.GetString(mediaOriginKey),
 	})
 }
